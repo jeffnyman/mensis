@@ -231,6 +231,7 @@ struct GpuRegs {
     u32 index_size = 2;  // bytes
     u64 index_base = 0;
     u32 instances = 1;
+    u64 indirect_base = 0;  // SET_BASE: where DRAW_INDIRECT's and DISPATCH_INDIRECT's arguments are
 };
 // A draw of `count` vertices (indices: their address, or 0 for 0, 1, 2...) and a dispatch of
 // x * y * z groups, run on the CPU; each says what it did, for the listing.

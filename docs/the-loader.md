@@ -1325,6 +1325,52 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     back out. What would help is those draws reading the textures from the GPU: the stored
     image laid out as the micro-tiled texture there (on the GPU), not from memory.
 
+76. **The constant engine; end-of-pipe writes once a job is read; indirect draws and
+    dispatches.** A look at how far the game gets, rather than how fast. From the save in
+    `work/loader-native`, "Continue" plays the Blood Minister's transfusion cutscene,
+    subtitles and all, then fades to the next scene; but behind the subtitles the screen is
+    one flat grey (128, 129, 126 in every pixel). The draws saved show the scene there,
+    walls, lamp and all, as far as its HDR image; it is lost at the end. On the way to why,
+    three things the command processor (`gpu.cpp`) didn't do:
+    - **The constant engine.** The console's second front end runs the constant buffers
+      (the `ccb` of `sceGnmSubmitCommandBuffers`), which were only listed: it fills its RAM
+      (WRITE_CONST_RAM, LOAD_CONST_RAM) and copies it out to memory (DUMP_CONST_RAM) for the
+      draws and dispatches that follow, in step with the draw buffers by counters
+      (INCREMENT_CE_COUNTER and WAIT_ON_DE_COUNTER_DIFF on its side, WAIT_ON_CE_COUNTER and
+      INCREMENT_DE_COUNTER on theirs), kept from job to job. Without it, the constants it
+      would have written stayed `ffffffff`: six full-screen effect passes a frame got NaN
+      positions and were dropped, and some compute shaders read nothing as their image.
+      Its packets now run as far ahead as its waits let it, at the start of each job and
+      each time the draw buffers count; those not yet run are kept for the next job.
+    - **The constant buffers copied when submitted.** With the constant engine running, the
+      game crashed as the cutscene began (its heap, in `DLRegularHeap`, broken): a
+      mip-making compute shader wrote a 256x256 texture into memory long since given to
+      others. Its image descriptor was a stale one, because the constant buffer it came from
+      had already been rewritten. The game keeps two constant buffers but lets itself run
+      more than a frame ahead of the last flip shown (it waits on the flip's argument in
+      `sceVideoOutGetFlipStatus`, by a count of its own; up to about three frames were
+      queued), so with the loader's GPU
+      that far behind, the next frame's constants were written over this one's before its
+      job ran. (On the console the constant engine reads them soon after they are submitted,
+      not held up by the draw buffers.) Each is now copied at submit. Two 300-second runs
+      since, no crash.
+    - **End-of-pipe writes once the job is read.** EVENT_WRITE_EOP and RELEASE_MEM wrote
+      their label (and raised their interrupt) as soon as the packet was read; on the console
+      that comes once the work before it is done, long after the command processor has read
+      on. The game, seeing it, may take back the rest of the buffer and write a later
+      frame's there while the loader is still reading it (seen: buffers that changed under
+      the reader, and walks broken partway). Now they land at the end of the job, or before
+      the GPU waits on memory (which may be for one of them).
+    - **DRAW_INDIRECT and DISPATCH_INDIRECT** (1,531 of each in a run), with SET_BASE for
+      where their arguments are: run, not skipped.
+    The grey is not fixed by these. In a frame, the image the colour grading reads is copied
+    from the last frame's result, which nothing writes the scene into: no draw or dispatch
+    reads the HDR image at all. Something that should is either not run or read wrongly;
+    next to find. `--gpu-check`: title 11 of 14 the same; in game 76 of 80 (the usual text
+    draws a step off), depth the same, validation clean, all 100 dispatches the same.
+    Draws 1,913,869 and 2,009,889, flips 3,487 and 3,586 (about 2.0 million and 3,337
+    before).
+
 ## Files
 
 | Path | |

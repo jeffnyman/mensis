@@ -152,7 +152,11 @@ u64 gpu_clock() {  // the GPU's 100 MHz counter, as EVENT_WRITE_EOP's "write the
 
 struct Job {
     std::vector<std::pair<u64, u32>> buffers;  // address, dwords: the draw buffers, run in order
-    std::vector<std::pair<u64, u32>> constants;  // the constant buffers: listed, not run
+    std::vector<std::pair<u64, u32>> constants;  // the constant buffers: the constant engine's (below)
+    // ...as they were when submitted: on the console the constant engine reads them soon after,
+    // not held up by the draw buffers, and the game may write a later frame's into the same
+    // memory while the draw buffers of this one still wait to be run
+    std::vector<std::vector<u32>> constant_copies;
     std::function<void()> then;  // after the job: a flip
     u32 ring_end = 0;  // compute: the read pointer to report once done
 };
@@ -173,6 +177,24 @@ struct Queue {
     std::string waiting;  // the wait it's in now, if any
 
     GpuRegs regs;  // the registers as the packets left them (the worker's own)
+
+    // The constant engine (the worker's own): on the console a second front end that runs the
+    // constant buffers alongside the draw buffers. It fills its RAM with constants
+    // (WRITE_CONST_RAM, LOAD_CONST_RAM) and copies them out to memory (DUMP_CONST_RAM) for the
+    // draws and dispatches that follow. The two keep in step by counters, kept from job to job:
+    // the draw buffers wait (WAIT_ON_CE_COUNTER) until the constant engine has counted past
+    // them, and count (INCREMENT_DE_COUNTER) once done with what it copied out; the constant
+    // buffers count (INCREMENT_CE_COUNTER) once a stage's constants are out, and wait
+    // (WAIT_ON_DE_COUNTER_DIFF) not to get too far ahead, which may be until a later job's draw
+    // buffers count. So the packets not run yet are kept (copied), and run as far as they may at
+    // the start of each job and each time the draw buffers count.
+    struct CePacket {
+        u32 op;
+        std::vector<u32> body;
+    };
+    std::deque<CePacket> ce;
+    u32 ce_count = 0, de_count = 0;
+    std::array<unsigned char, 0x10000> ce_ram{};
 };
 
 // A shader program a draw or dispatch used: where, its resource words (register and other
@@ -219,6 +241,67 @@ struct Walk {
     std::ofstream* out;  // the listing, if this job is listed
     void line(int depth, const std::string& s) {
         if (out) *out << std::string(size_t(depth) * 4, ' ') << s << "\n";
+    }
+
+    // A constant buffer's packets, indirect buffers followed, kept for the constant engine.
+    void ce_take(const u32* p, u32 dwords, int depth) {
+        for (u32 i = 0; i < dwords;) {
+            u32 h = p[i], type = h >> 30;
+            if (type == 2) {
+                i++;
+                continue;
+            }
+            u32 body = ((h >> 16) & 0x3fff) + 1;
+            if (type != 3 || i + 1 + body > dwords) break;
+            u32 op = (h >> 8) & 0xff;
+            const u32* b = p + i + 1;
+            if ((op == 0x33 || op == 0x3f) && body >= 3) {
+                u64 at = addr_of(b[0], b[1]);
+                u32 n = b[2] & 0xfffff;
+                if (depth < 4 && in_heap(at, u64(n) * 4)) ce_take(reinterpret_cast<const u32*>(at), n, depth + 1);
+            } else if (op != 0x10) {  // (not a NOP)
+                q.ce.push_back({op, std::vector<u32>(b, b + body)});
+            }
+            i += 1 + body;
+        }
+    }
+
+    // The constant engine's packets, until one waits for the draw buffers to catch up.
+    void ce_run() {
+        while (!q.ce.empty()) {
+            const auto& [op, b] = q.ce.front();
+            u32 n = u32(b.size());
+            if (op == 0x88 && n >= 1 && i64(q.ce_count) - i64(q.de_count) >= i64(b[0])) return;  // WAIT_ON_DE_COUNTER_DIFF
+            switch (op) {
+                case 0x84: q.ce_count++; break;  // INCREMENT_CE_COUNTER
+                case 0x81: {  // WRITE_CONST_RAM: offset, data...
+                    if (n < 2) break;
+                    u32 at = b[0] & 0xffff, bytes = std::min<u32>((n - 1) * 4, u32(q.ce_ram.size()) - at);
+                    std::memcpy(q.ce_ram.data() + at, b.data() + 1, bytes);
+                    break;
+                }
+                case 0x83: {  // DUMP_CONST_RAM: offset, dwords, address lo, address hi
+                    if (n < 4) break;
+                    u32 at = b[0] & 0xffff, bytes = std::min<u32>((b[1] & 0x7fff) * 4, u32(q.ce_ram.size()) - at);
+                    u64 to = b[2] | (u64(b[3] & 0xffff) << 32);
+                    if (!in_heap(to, bytes)) break;
+                    vkdraw::Doing doing("the constant engine's copy out (DUMP_CONST_RAM)");
+                    std::memcpy(reinterpret_cast<void*>(to), q.ce_ram.data() + at, bytes);
+                    break;
+                }
+                case 0x80: {  // LOAD_CONST_RAM: address lo, address hi, dwords, offset
+                    if (n < 4) break;
+                    u64 from = b[0] | (u64(b[1] & 0xffff) << 32);
+                    u32 at = b[3] & 0xffff, bytes = std::min<u32>((b[2] & 0x7fff) * 4, u32(q.ce_ram.size()) - at);
+                    if (!in_heap(from, bytes)) break;
+                    vkdraw::Doing doing("the constant engine's copy in (LOAD_CONST_RAM)");
+                    std::memcpy(q.ce_ram.data() + at, reinterpret_cast<const void*>(from), bytes);
+                    break;
+                }
+                default: break;
+            }
+            q.ce.pop_front();
+        }
     }
 
     // The packets at addr, dwords long; run (memory writes and waits) unless list_only.
@@ -278,6 +361,9 @@ struct Walk {
                     case 0x2a: r.index_size = (b[0] & 3) == 1 ? 4 : 2; break;  // INDEX_TYPE
                     case 0x26: if (body >= 2) r.index_base = (b[0] & ~1u) | (u64(b[1] & 0xffff) << 32); break;
                     case 0x2f: r.instances = b[0]; break;  // NUM_INSTANCES
+                    case 0x11:  // SET_BASE: which base, address lo, address hi (1: the indirect arguments')
+                        if (body >= 3 && (b[0] & 0xf) == 1) r.indirect_base = (b[1] & ~7u) | (u64(b[2] & 0xffff) << 32);
+                        break;
                     default: break;
                 }
                 if (is_draw(op)) {
@@ -287,13 +373,15 @@ struct Walk {
                     if (op == 0x2d && body >= 1) done = gpu_draw(r, b[0], 0, 0);
                     else if (op == 0x27 && body >= 4) done = gpu_draw(r, b[3], b[1] | (u64(b[2] & 0xffff) << 32), 0);
                     else if (op == 0x35 && body >= 3) done = gpu_draw(r, b[2], r.index_base, b[1]);
+                    else if (op == 0x24 && body >= 4) done = draw_indirect(r, b);
                     else if (M.draw) done = "(this kind of draw isn't run yet)";
                     if (!done.empty()) what += ": " + done;
                 }
                 if (op == 0x15 || op == 0x16) {
                     what += std::format(" [cs {:#x}]", note_shader(q, "cs", 0x20c, 0x212, 0x240));
                     std::string done = op == 0x15 && body >= 3 ? gpu_dispatch(r, b[0], b[1], b[2])
-                                       : M.draw ? "(indirect dispatches aren't run yet)" : "";
+                                       : op == 0x16 && body >= 2 ? dispatch_indirect(r, b, body)
+                                                                 : "";
                     if (!done.empty()) what += ": " + done;
                 }
             }
@@ -307,6 +395,34 @@ struct Walk {
     }
 
     static u64 addr_of(u32 lo, u32 hi) { return (lo & ~3u) | (u64(hi & 0xffff) << 32); }
+
+    // DISPATCH_INDIRECT: the group counts (x, y, z) in memory, at SET_BASE's address plus an
+    // offset (a compute queue's packet has the address itself)
+    std::string dispatch_indirect(const GpuRegs& r, const u32* b, u32 n) {
+        u64 at = q.compute && n >= 3 ? addr_of(b[0], b[1]) : r.indirect_base + b[0];
+        if (!in_heap(at, 12)) return std::format("(arguments at {:#x}: not in the game's memory)", at);
+        if (!M.draw) return "";
+        const u32* g = reinterpret_cast<const u32*>(at);
+        if (!g[0] || !g[1] || !g[2]) return std::format("{} x {} x {} groups: none", g[0], g[1], g[2]);
+        return std::format("{} x {} x {} groups from {:#x}: ", g[0], g[1], g[2], at) + gpu_dispatch(r, g[0], g[1], g[2]);
+    }
+
+    // DRAW_INDIRECT: offset, the user register for the first vertex, the one for the first
+    // instance, initiator; the arguments in memory at SET_BASE's address plus the offset:
+    // vertices, instances, first vertex, first instance
+    std::string draw_indirect(GpuRegs& r, const u32* b) {
+        u64 at = r.indirect_base + b[0];
+        if (!in_heap(at, 16)) return std::format("(arguments at {:#x}: not in the game's memory)", at);
+        if (!M.draw) return "";
+        const u32* a = reinterpret_cast<const u32*>(at);
+        if (!a[0] || !a[1]) return std::format("{} vertices, {} instances: none", a[0], a[1]);
+        GpuRegs ri = r;
+        ri.instances = a[1];
+        u32 vtx = b[1] & 0xffff, inst = b[2] & 0xffff;  // (registers, as SET_SH_REG numbers them)
+        if (vtx && vtx < ri.sh.size()) ri.sh[vtx] = a[2];
+        if (inst && inst < ri.sh.size()) ri.sh[inst] = a[3];
+        return std::format("{} vertices x {} from {:#x}: ", a[0], a[1], at) + gpu_draw(ri, a[0], 0, 0);
+    }
 
     std::string describe(u32 op, const u32* b, u32 n) {
         switch (op) {
@@ -372,23 +488,43 @@ struct Walk {
     // An end-of-pipe or release write: data_sel 1 = 32 bits, 2 = 64, 3 = the GPU's clock. The
     // graphics queue's interrupt (int_sel) is the end-of-pipe event the driver reports to
     // sceGnmAddEqEvent's queues; a compute queue's have events of their own, not yet reported.
+    //
+    // Not done at once, but once the job's packets are all read (or before the GPU waits on
+    // memory, which may be for one of them). On the console the write comes when the work
+    // before it is done, long after the command processor has read on past it; the game, once
+    // it sees the write, may take back the memory the rest of the packets are in and write the
+    // next frame's there.
+    struct Landing {
+        u64 at;
+        u32 data_sel, int_sel, lo, hi;
+    };
+    std::vector<Landing> landings;
+
     std::string end_of_pipe(u64 at, u32 data_sel, u32 int_sel, u32 lo, u32 hi) {
+        landings.push_back({at, data_sel, int_sel, lo, hi});
         std::string s;
-        bool ok = true;
         switch (data_sel) {
-            case 1: ok = write32(at, lo); s = std::format("[{:#x}] = {:#x}", at, lo); break;
-            case 2: ok = write64(at, lo | (u64(hi) << 32)); s = std::format("[{:#x}] = {:#x}", at, lo | (u64(hi) << 32)); break;
-            case 3: ok = write64(at, gpu_clock()); s = std::format("[{:#x}] = the time", at); break;
+            case 1: s = std::format("[{:#x}] = {:#x}", at, lo); break;
+            case 2: s = std::format("[{:#x}] = {:#x}", at, lo | (u64(hi) << 32)); break;
+            case 3: s = std::format("[{:#x}] = the time", at); break;
             default: s = "(no write)";
         }
-        if (!ok) s += " (not in the game's memory; skipped)";
-        if (int_sel && !q.compute) {
-            trigger_event(EVENT_GRAPHICS, GRAPHICS_EOP, 0);
-            s += ", interrupt";
-        } else if (int_sel) {
-            s += ", interrupt (a compute queue's; not reported)";
+        if (data_sel >= 1 && data_sel <= 3 && !in_heap(at, data_sel == 1 ? 4 : 8)) s += " (not in the game's memory; skipped)";
+        if (int_sel) s += q.compute ? ", interrupt (a compute queue's; not reported)" : ", interrupt";
+        return s + " (once the job is read)";
+    }
+
+    void land() {
+        for (const Landing& l : landings) {
+            switch (l.data_sel) {
+                case 1: write32(l.at, l.lo); break;
+                case 2: write64(l.at, l.lo | (u64(l.hi) << 32)); break;
+                case 3: write64(l.at, gpu_clock()); break;
+                default: break;
+            }
+            if (l.int_sel && !q.compute) trigger_event(EVENT_GRAPHICS, GRAPHICS_EOP, 0);
         }
-        return s;
+        landings.clear();
     }
 
     std::string execute(u32 op, const u32* b, u32 n, int depth, bool list_only) {
@@ -436,12 +572,21 @@ struct Walk {
                 }
                 return std::format("copy {} bytes {:#x} -> {:#x}", bytes, src, dst);
             }
+            case 0x86:  // WAIT_ON_CE_COUNTER: the constant engine is as far on as it may be already
+                ce_run();
+                return std::format("constant engine at {}, draw buffers at {}{}", q.ce_count, q.de_count,
+                                   q.ce_count > q.de_count ? "" : " (not past them: not waited for)");
+            case 0x85:  // INCREMENT_DE_COUNTER: the constant engine may go on
+                q.de_count++;
+                ce_run();
+                return "";
             case 0x3c: {  // WAIT_REG_MEM: wait until memory compares true
                 if (n < 5) return "";
                 std::string s = describe(op, b, n);
                 if (!((b[0] >> 4) & 1)) return s + " (a register; not waited for)";
                 u64 at = addr_of(b[1], b[2]);
                 if (!in_heap(at, 4)) return s + " (not in the game's memory; not waited for)";
+                land();  // (the wait may be for one of them)
                 auto* v = reinterpret_cast<const std::atomic<u32>*>(at);
                 if (compare(b[0], v->load(std::memory_order_acquire) & b[4], b[3])) return s;
                 {
@@ -483,16 +628,20 @@ void work(Queue* q) {
             std::filesystem::create_directories(dir);
             file.open(dir / std::format("{}-{}.txt", q->name, number), std::ios::binary);
         }
-        Walk w{*q, file.is_open() ? &file : nullptr};
+        Walk w{*q, file.is_open() ? &file : nullptr, {}};
         vkdraw::Doing doing("the command processor (between draws)");
-        for (auto [at, dw] : job.constants) {
-            w.line(0, std::format("constant buffer {:#x}, {} dwords (listed, not run):", at, dw));
+        for (size_t k = 0; k < job.constants.size(); k++) {
+            auto [at, dw] = job.constants[k];
+            w.line(0, std::format("constant buffer {:#x}, {} dwords (the constant engine's):", at, dw));
             w.run(at, dw, 1, true);
+            w.ce_take(job.constant_copies[k].data(), u32(job.constant_copies[k].size()), 0);
         }
+        w.ce_run();
         for (auto [at, dw] : job.buffers) {
             w.line(0, std::format("{} {:#x}, {} dwords:", q->compute ? "ring" : "draw buffer", at, dw));
             w.run(at, dw, 1, false);
         }
+        w.land();  // the end-of-pipe writes, the job's packets all read
         vkdraw::flush();  // what the job drew on the PC's GPU, done (as the job is)
         if (q->compute && q->rptr_addr && in_heap(q->rptr_addr, 4))
             reinterpret_cast<std::atomic<u32>*>(q->rptr_addr)->store(job.ring_end, std::memory_order_release);
@@ -529,7 +678,11 @@ void gpu_submit(u32 count, const u64* dcbs, const u32* dcb_bytes, const u64* ccb
     Job job;
     for (u32 i = 0; i < count; i++) {
         if (dcbs && dcb_bytes && dcbs[i] && dcb_bytes[i]) job.buffers.push_back({dcbs[i], dcb_bytes[i] / 4});
-        if (ccbs && ccb_bytes && ccbs[i] && ccb_bytes[i]) job.constants.push_back({ccbs[i], ccb_bytes[i] / 4});
+        if (ccbs && ccb_bytes && ccbs[i] && ccb_bytes[i] && in_heap(ccbs[i], ccb_bytes[i] / 4 * 4)) {
+            const u32* p = reinterpret_cast<const u32*>(ccbs[i]);
+            job.constants.push_back({ccbs[i], ccb_bytes[i] / 4});
+            job.constant_copies.emplace_back(p, p + ccb_bytes[i] / 4);
+        }
     }
     job.then = std::move(then);
     push(queue(0), std::move(job));
