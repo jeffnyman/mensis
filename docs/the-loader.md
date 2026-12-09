@@ -170,6 +170,15 @@ Exit Game, which it shows first next time, so after the first such run
 picks "Play Offline", the two messages about the network, and "Continue", and the game
 loads where it was left. (Delete `files/savedata` to start over.)
 
+The sticks go by name too, pushed all the way: `lup`, `ldown`, `lleft`, `lright` (the left
+stick: walking) and `rup`, `rdown`, `rleft`, `rright` (the right: the camera); and `*N` holds
+a press for N frames instead of 6. Added to the presses above,
+`,2150:options,2200:circle` skips the opening cutscene (the Options button, then Circle),
+and the hunter stands in the clinic from about frame 2,200;
+`,2250:lup*120,2400:rright*40,2450:lup*120,2600:lright*80,2700:rleft*40` (with
+`--seconds 420`) walks them forward for four seconds, turns the camera, walks on, steps
+right and turns the camera back.
+
 The game's own files (`/app0/`) are read from `work/update`, then `work/base`: the 1.09
 update's files over the base game's, as [the package](the-package.md) extracts them. Run from
 the repository's root, or name the folders with `--app0` (more than once, first match wins).
@@ -1449,6 +1458,22 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     same; in game 76 of 80, depth the same, validation clean, all 100 dispatches the
     same; the cutscene's own draws (`--save-from 1950`) 63 of 80. Draws 1,998,903 and
     2,026,824, flips 3,210 and 3,237.
+
+80. **The game, played: the sticks in `--press`.** Item 79's frames late in the cutscene
+    were dark by design: a fade, from flip 2,600 to black at 2,690 and back from 2,770
+    (the patient passing out), then the clinic in moonlight. A ten-minute run plays the
+    whole cutscene (the beast rising from the pool of blood and burning, the messengers
+    climbing over the patient, "Ahh, you've found yourself a hunter..." at flip 5,000).
+    Options, then Circle, skips it, and the game is the player's from flip 2,200: the
+    hunter by the gurney, the health and stamina bars, the item slots, the counters. To
+    move them `--press` now pushes the sticks (`lup`, `rright`, ...) and holds a press for
+    as long as asked (`*N` frames); the summary lists those too. The hunter climbs off
+    the gurney, walks and runs along the shelves, the camera following and turning, the
+    animations playing. Seen on the way, for later: the lighting comes and goes from frame
+    to frame (the shelves lit warm in one, dark in the next, the room once nearly black);
+    streaks across the ceiling at the top of the frame; and the camera now and then close
+    against the hunter's collar as it turns (perhaps the game's own, against the
+    shelves). One of the counters shows 300 for a new character. `check.py` 27 the same.
 
 ## Files
 

@@ -5,7 +5,7 @@
 //
 //     mensis-loader <prepared.elf> <symbols.tsv> <out dir> [--seconds N] [--calls N]
 //                   [--frames N] [--log N] [--window] [--no-draw] [--cpu] [--gpu-check] [--app0 DIR]...
-//                   [--press F:BUTTONS[,F:BUTTONS]...] [--snapshots N] [--name TEXT] [--save-from F]
+//                   [--press F:BUTTONS[*N][,...]] [--snapshots N] [--name TEXT] [--save-from F]
 //                   [--save-ps ADDRESS[,ADDRESS...]]
 //
 // --save-from F saves draws to <out>/draws/ (and compares them, with --gpu-check) only from
@@ -21,9 +21,11 @@
 // Where the Vulkan SDK was there to build with (Windows), the draws are drawn on the PC's GPU;
 // --cpu draws them on the CPU instead, as the Linux build always does.
 //
-// --press holds the controller's buttons down at flip F (for 6 flips), for runs that go past a
-// menu the same way each time: say --press 900:cross,960:down+cross. The buttons: cross,
-// circle, square, triangle, up, down, left, right, l1, r1, l2, r2, l3, r3, options, touchpad. In
+// --press holds the controller's buttons down at flip F (for 6 flips, or N with *N), for runs
+// that go past a menu, or walk somewhere, the same way each time: say --press
+// 900:cross,960:down+cross,2300:lup*90. The buttons: cross, circle, square, triangle, up, down,
+// left, right, l1, r1, l2, r2, l3, r3, options, touchpad; and the sticks, pushed all the way:
+// lup, ldown, lleft, lright (the left stick, walking), rup, rdown, rleft, rright (the right). In
 // the window (--window), the keyboard is the controller too, and so is an XInput gamepad
 // (docs/the-loader.md has the keys).
 //
@@ -559,6 +561,16 @@ int main(int argc, char** argv) {
             for (size_t at = 0; at <= list.size();) {
                 size_t end = std::min(list.find(',', at), list.size());
                 std::string item = list.substr(at, end - at);
+                u64 hold = 0;
+                if (size_t star = item.find('*'); star != std::string::npos) {  // *N: held N flips
+                    std::string n = item.substr(star + 1);
+                    if (n.empty() || n.find_first_not_of("0123456789") != std::string::npos) {
+                        std::cerr << "--press: \"" << item << "\": after * a number of flips\n";
+                        return 2;
+                    }
+                    hold = std::stoull(n);
+                    item.resize(star);
+                }
                 size_t colon = item.find(':');
                 u32 bits = 0;
                 bool ok = colon != std::string::npos && colon > 0 &&
@@ -571,10 +583,10 @@ int main(int argc, char** argv) {
                     b = plus + 1;
                 }
                 if (!ok) {
-                    std::cerr << "--press: \"" << item << "\" isn't frame:button[+button...]\n";
+                    std::cerr << "--press: \"" << item << "\" isn't frame:button[+button...][*flips]\n";
                     return 2;
                 }
-                M.presses.push_back({std::stoull(item.substr(0, colon)), bits});
+                M.presses.push_back({std::stoull(item.substr(0, colon)), bits, hold});
                 at = end + 1;
             }
         } else if (a == "--app0" && i + 1 < argc) {
@@ -603,7 +615,7 @@ int main(int argc, char** argv) {
     if (pos.size() != 3) {
         std::cerr << "usage: mensis-loader <prepared.elf> <symbols.tsv> <out dir> "
                      "[--seconds N] [--calls N] [--frames N] [--log N] [--window] [--no-draw] [--cpu] [--gpu-check] [--app0 DIR]... "
-                     "[--press F:BUTTONS[,F:BUTTONS]...] [--snapshots N] [--name TEXT] [--save-from F] [--save-ps ADDRESS]\n";
+                     "[--press F:BUTTONS[*N][,...]] [--snapshots N] [--name TEXT] [--save-from F] [--save-ps ADDRESS]\n";
         return 2;
     }
     M.out_dir = pos[2];

@@ -125,6 +125,14 @@ struct GameThread {
     bool detached = false;
 };
 
+// --press: from flip `at`, `bits` (buttons, and the sticks pushed: pad.cpp) held for `hold`
+// flips (0: the usual 6)
+struct Press {
+    u64 at = 0;
+    u32 bits = 0;
+    u64 hold = 0;
+};
+
 struct Machine {
     std::vector<Import> imports;  // by index; index imports.size() is the exit handler
     std::vector<Standin> standin;  // by index; null = none
@@ -169,7 +177,7 @@ struct Machine {
     bool gpu = false;  // draw on the PC's GPU what it can (the default where there is Vulkan; --cpu: not)
     std::string out_dir;
     std::vector<std::string> app0;  // the folders /app0/ is read from, first match wins
-    std::vector<std::pair<u64, u32>> presses;  // --press: from which flip, which buttons (pad.cpp)
+    std::vector<Press> presses;  // --press: from which flip, which buttons and sticks, how long (pad.cpp)
     std::string name = "Hunter";  // --name: what the player types when the game asks (dialogs.cpp)
     std::chrono::steady_clock::time_point t0;
     Fault fault;  // the first fault, if a fault stopped the run

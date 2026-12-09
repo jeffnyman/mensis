@@ -3,7 +3,8 @@
 // The player: one user, logged in from the start (libSceUserService), and their controller
 // (libScePad). What the controller reports comes from the platform (on Windows, the keys held
 // in the window and an XInput gamepad, platform_windows.cpp), and from --press, which holds
-// buttons down from given frames, so that a run can go past a menu the same way each time.
+// buttons down (or pushes a stick all the way) from given frames, so that a run can go past a
+// menu, or walk somewhere, the same way each time.
 //
 // ScePadData, as scePadReadState fills it (120 bytes): the buttons (32 bits), the sticks (left
 // x and y, right x and y: a byte each, 128 the middle, y growing downwards), the triggers (L2,
@@ -37,7 +38,14 @@ constexpr Button BUTTONS[] = {
     {"l3", 0x2},        {"r3", 0x4},      {"options", 0x8},  {"up", 0x10},       {"right", 0x20},  {"down", 0x40},
     {"left", 0x80},     {"l2", 0x100},    {"r2", 0x200},     {"l1", 0x400},      {"r1", 0x800},    {"triangle", 0x1000},
     {"circle", 0x2000}, {"cross", 0x4000}, {"square", 0x8000}, {"touchpad", 0x100000},
+    // not buttons: the sticks pushed all the way, for --press (bits the controller doesn't use)
+    {"lup", 1u << 24},  {"ldown", 1u << 25}, {"lleft", 1u << 26}, {"lright", 1u << 27},
+    {"rup", 1u << 28},  {"rdown", 1u << 29}, {"rleft", 1u << 30}, {"rright", 1u << 31},
 };
+constexpr u32 STICKS = 0xff000000u;
+
+// a stick's axis, pushed one way (to 0), the other (to 255), both or neither (the middle)
+std::uint8_t axis(std::uint8_t now, bool low, bool high) { return low == high ? now : low ? 0 : 255; }
 
 std::string names(u32 bits) {
     std::string s;
@@ -51,11 +59,19 @@ u64 g_reads = 0;
 std::vector<std::string> g_presses;  // the first few times buttons went down, for the summary
 u32 g_held = 0;
 
-PadInput current() {
+// what the controller reports, and (in pressed) what --press holds, sticks included
+PadInput current(u32* pressed = nullptr) {
     PadInput in = platform::pad_input();
     u64 flip = video_flips();
-    for (auto [at, bits] : M.presses)
-        if (flip >= at && flip < at + HOLD) in.buttons |= bits;
+    u32 held = 0;
+    for (const Press& p : M.presses)
+        if (flip >= p.at && flip < p.at + (p.hold ? p.hold : HOLD)) held |= p.bits;
+    in.buttons |= held & ~STICKS;
+    in.lx = axis(in.lx, held >> 26 & 1, held >> 27 & 1);
+    in.ly = axis(in.ly, held >> 24 & 1, held >> 25 & 1);  // (y grows downwards: up is 0)
+    in.rx = axis(in.rx, held >> 30 & 1, held >> 31 & 1);
+    in.ry = axis(in.ry, held >> 28 & 1, held >> 29 & 1);
+    if (pressed) *pressed = in.buttons | (held & STICKS);
     if (in.buttons & 0x100) in.l2 = 255;  // L2 and R2 pressed as buttons pull their triggers too
     if (in.buttons & 0x200) in.r2 = 255;
     return in;
@@ -97,7 +113,8 @@ i64 pad_open(const u64* a, std::string& note) {
 // scePadReadState(handle, ScePadData *)
 i64 read_state(const u64* a, std::string& note) {
     if (i64(std::int32_t(a[0])) != HANDLE) return PAD_INVALID_HANDLE;
-    PadInput in = current();
+    u32 pressed = 0;
+    PadInput in = current(&pressed);
     unsigned char d[120] = {};
     std::memcpy(d, &in.buttons, 4);
     d[4] = in.lx, d[5] = in.ly, d[6] = in.rx, d[7] = in.ry, d[8] = in.l2, d[9] = in.r2;
@@ -108,12 +125,12 @@ i64 read_state(const u64* a, std::string& note) {
     std::memcpy(d + 80, &us, 8);
     d[104] = 1;
     std::memcpy(ptr<void>(a[1]), d, sizeof d);
-    if (in.buttons) note = names(in.buttons);
+    if (pressed) note = names(pressed);
     std::lock_guard lock(g_lock);
     g_reads++;
-    u32 down = in.buttons & ~g_held;
-    if (down && g_presses.size() < 20) g_presses.push_back(std::format("{} (frame {})", names(down), video_flips()));
-    g_held = in.buttons;
+    u32 down = pressed & ~g_held;
+    if (down && g_presses.size() < 40) g_presses.push_back(std::format("{} (frame {})", names(down), video_flips()));
+    g_held = pressed;
     return 0;
 }
 
