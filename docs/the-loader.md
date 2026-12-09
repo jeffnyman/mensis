@@ -1371,6 +1371,36 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     Draws 1,913,869 and 2,009,889, flips 3,487 and 3,586 (about 2.0 million and 3,337
     before).
 
+77. **Why the scene was grey: `strlen` stopped at 64 KiB.** Item 76's next to find. The
+    game's own tone mapping (FromSoftware's, `FUN_012b5640`, counted by breakpoints on it)
+    never ran: its frame builder (`FUN_0269e990`) records it only when a library isn't there
+    (`DAT_059406e0`). The library is **YEBIS 2**, Silicon Studio's post effects (glare,
+    depth of field, lens effects, tone mapping), built into the executable with its 2,551
+    shaders and a 300 KiB text describing their parameters and techniques. Its effect had
+    none of either: 174,000 asserts a run in `stdout.txt` (`GetHandle_tech_MadT1_Sn(...)
+    failed`, `Assertion Failed (hTech) (DrawRectGPU_TonemapHDR)`, `SetTexture` past the end
+    of an empty parameter list), so it bound no textures (the pixel shaders' user data zero,
+    where a CUE texture slot was only ever cleared: caught by a hardware watchpoint) and drew
+    no tone mapping. The reason: it copies that text with `strlen`, and the stand-in
+    capped it at 64 KiB (as the Python stand-ins did), so it never reached
+    `GlobalParameter:`, at 0x4a31a. `strlen`, `strcmp` and `strncmp` are now the C
+    library's, uncapped. Two more found on the way:
+    - **A scalar load's literal offset is in dwords**, not bytes, on this GPU (LLVM encodes
+      them so for Sea Islands; a literal like 0x273 says as much): the CPU's interpreter and
+      the translator both read it as bytes, so constants loaded that way (past the 8-bit
+      immediate's 1 KiB) came from the wrong place. (An SGPR's offset is in bytes, as it was.)
+    - **`qsort`** had no stand-in, so it did nothing; it sorts now, with the game's compare
+      called as the game calls (System V). (40 calls; not YEBIS's.)
+    YEBIS now runs its whole chain each frame (glare and bloom levels, the luminance and
+    its adaptation, depth of field, its tone mapping into the frame the colour grading
+    reads), with no asserts. But the screen is black, not grey, behind the subtitles: its
+    last passes write nothing that changes the frame. `--gpu-check` finds ten of its draws
+    (16-bit float targets) where the GPU and the CPU disagree wholly, by up to 64,512 in a
+    half's bits (an infinity, a NaN, beside a value): one or the other works some of them
+    out wrongly. Next. Title 11 of 14 the same; in game 64 of 78 (the four usual text draws,
+    and those ten), depth the same, validation clean, all 100 dispatches the same. Draws
+    1,826,194 and 1,849,045, flips 3,003 and 3,040 (YEBIS's passes cost about a tenth).
+
 ## Files
 
 | Path | |

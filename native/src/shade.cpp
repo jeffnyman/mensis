@@ -1393,7 +1393,10 @@ void smrd(Wave& w, const Memory& mem, u32 op, u32 dst, u32 base, bool imm, u32 o
     if (op == 0x1d || op == 0x1f) return;  // cache invalidations
     u32 count = 1u << (op & 7);
     bool buffer = op >= 8;
-    u64 offset = imm ? u64(off) * 4 : off == 255 ? lit : sget(w, off, lit);
+    // the offset: in dwords if in the instruction, or in the literal after it (on this GPU, as
+    // LLVM encodes them for Sea Islands: a literal like 0x273, not a multiple of 4, says as much);
+    // in bytes if in an SGPR
+    u64 offset = imm ? u64(off) * 4 : off == 255 ? u64(lit) * 4 : sget(w, off, lit);
     u64 at = buffer ? Buffer(&w.s[base]).base + offset : (sget64(w, base, 0) & ~3ull) + offset;
     for (u32 k = 0; k < count; k++) sset(w, dst + k, load<u32>(mem, at + 4 * k));
 }

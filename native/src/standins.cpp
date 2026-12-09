@@ -77,16 +77,14 @@ i64 s_strrchr(const u64* a, std::string&) {
     return i64(std::strrchr(ptr<char>(a[0]), int(a[1] & 0xff)));
 }
 
-i64 s_strlen(const u64* a, std::string&) { return i64(strnlen(ptr<char>(a[0]), 1 << 16)); }
+// The whole string, however long. (Capped at 64 KiB, as the Python stand-ins were, YEBIS (the
+// post effects) read only the first 64 KiB of its effects' description, about 300 KiB, and
+// found none of their parameters or techniques: so no tone mapping, and a grey screen.)
+i64 s_strlen(const u64* a, std::string&) { return i64(std::strlen(ptr<char>(a[0]))); }
 
-// The Python stand-ins compare at most 512 characters of each string.
-i64 s_strcmp(const u64* a, std::string&) {
-    return sign(std::strncmp(ptr<char>(a[0]), ptr<char>(a[1]), 512));
-}
+i64 s_strcmp(const u64* a, std::string&) { return sign(std::strcmp(ptr<char>(a[0]), ptr<char>(a[1]))); }
 
-i64 s_strncmp(const u64* a, std::string&) {
-    return sign(std::strncmp(ptr<char>(a[0]), ptr<char>(a[1]), std::min<u64>(a[2], 512)));
-}
+i64 s_strncmp(const u64* a, std::string&) { return sign(std::strncmp(ptr<char>(a[0]), ptr<char>(a[1]), a[2])); }
 
 i64 s_strcpy(const u64* a, std::string&) {
     std::strcpy(ptr<char>(a[0]), ptr<char>(a[1]));

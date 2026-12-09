@@ -580,7 +580,8 @@ Values evaluate(const Program& p, const u32* user, u32 user_count, const shade::
                     }
                     break;
                 }
-                u64 offset = imm ? u64(off) * 4 : get(off, in.lit, ok);
+                // (dwords in the instruction or its literal, bytes in an SGPR: as the CPU's smrd)
+                u64 offset = imm ? u64(off) * 4 : off == 255 ? u64(in.lit) * 4 : get(off, in.lit, ok);
                 u64 at;
                 if (op >= 8) {  // through a buffer descriptor
                     u32 desc[4];

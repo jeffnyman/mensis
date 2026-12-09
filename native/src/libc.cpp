@@ -6,11 +6,13 @@
 // ones (_FLog, _Sin, _Stoul, ...), which its headers' inline functions call. Floating-point
 // arguments and results travel in xmm registers, so these read the call's frame.
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <vector>
 
 #include "loader.hpp"
 
@@ -275,6 +277,28 @@ i64 s_assert(const u64* a, std::string& note) {
     return 0;
 }
 
+// qsort(base, count, size, compare): sorted with the game's own compare, called as the game
+// calls (System V). Unhandled it did nothing, and what was meant to be sorted wasn't: YEBIS (the
+// post effects) sorts its effects' parameters and techniques by name and looks them up by
+// halving, so it found none of them, and drew neither the tone mapping nor anything with a
+// texture.
+i64 s_qsort(const u64* a, std::string& note) {
+    using Compare = int(__attribute__((sysv_abi)) *)(const void*, const void*);
+    auto* base = ptr<unsigned char>(a[0]);
+    u64 count = a[1], size = a[2];
+    auto compare = reinterpret_cast<Compare>(a[3]);
+    note = std::format("{} of {} bytes", count, size);
+    if (count < 2 || !size || !compare) return 0;
+    std::vector<u64> order(count);
+    for (u64 i = 0; i < count; i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](u64 x, u64 y) { return compare(base + x * size, base + y * size) < 0; });
+    std::vector<unsigned char> sorted(count * size);
+    for (u64 i = 0; i < count; i++) std::memcpy(sorted.data() + i * size, base + order[i] * size, size);
+    std::memcpy(base, sorted.data(), sorted.size());
+    return 0;
+}
+
 // _Atomic_fetch_add_4(int *p, int v, order), _Atomic_fetch_sub_4: the old value
 i64 s_fetch_add(const u64* a, std::string&) {
     return __atomic_fetch_add(ptr<std::int32_t>(a[0]), std::int32_t(a[1]), __ATOMIC_SEQ_CST);
@@ -308,7 +332,7 @@ void add_libc_standins(std::unordered_map<std::string, Standin>& t) {
         {"_WStod", s_wstod},
 
         {"free", nothing}, {"_ZdlPv", nothing}, {"_ZdaPv", nothing},
-        {"_ZnwmRKSt9nothrow_t", s_malloc}, {"_Assert", s_assert},
+        {"_ZnwmRKSt9nothrow_t", s_malloc}, {"_Assert", s_assert}, {"qsort", s_qsort},
         {"_Atomic_fetch_add_4", s_fetch_add}, {"_Atomic_fetch_sub_4", s_fetch_sub},
     };
     for (auto [name, fn] : list) t.insert_or_assign(name, fn);
