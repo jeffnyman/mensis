@@ -157,6 +157,7 @@ struct Job {
     // not held up by the draw buffers, and the game may write a later frame's into the same
     // memory while the draw buffers of this one still wait to be run
     std::vector<std::vector<u32>> constant_copies;
+    std::vector<std::vector<u32>> draw_copies;  // the draw buffers too, for the same reason
     std::function<void()> then;  // after the job: a flip
     u32 ring_end = 0;  // compute: the read pointer to report once done
 };
@@ -305,12 +306,13 @@ struct Walk {
     }
 
     // The packets at addr, dwords long; run (memory writes and waits) unless list_only.
-    void run(u64 addr, u32 dwords, int depth, bool list_only) {
-        if (!in_heap(addr, u64(dwords) * 4)) {
+    // (copy: the packets as they were when submitted, if kept; addr is still where they were)
+    void run(u64 addr, u32 dwords, int depth, bool list_only, const u32* copy = nullptr) {
+        if (!copy && !in_heap(addr, u64(dwords) * 4)) {
             line(depth, std::format("({:#x}, {} dwords: not in the game's memory; skipped)", addr, dwords));
             return;
         }
-        const u32* p = reinterpret_cast<const u32*>(addr);
+        const u32* p = copy ? copy : reinterpret_cast<const u32*>(addr);
         u32 i = 0;
         while (i < dwords) {
             u32 h = p[i];
@@ -637,9 +639,11 @@ void work(Queue* q) {
             w.ce_take(job.constant_copies[k].data(), u32(job.constant_copies[k].size()), 0);
         }
         w.ce_run();
-        for (auto [at, dw] : job.buffers) {
+        for (size_t k = 0; k < job.buffers.size(); k++) {
+            auto [at, dw] = job.buffers[k];
             w.line(0, std::format("{} {:#x}, {} dwords:", q->compute ? "ring" : "draw buffer", at, dw));
-            w.run(at, dw, 1, false);
+            const auto* copy = k < job.draw_copies.size() && !job.draw_copies[k].empty() ? job.draw_copies[k].data() : nullptr;
+            w.run(at, dw, 1, false, copy);
         }
         w.land();  // the end-of-pipe writes, the job's packets all read
         vkdraw::flush();  // what the job drew on the PC's GPU, done (as the job is)
@@ -677,7 +681,12 @@ void gpu_submit(u32 count, const u64* dcbs, const u32* dcb_bytes, const u64* ccb
                 const u32* ccb_bytes, std::function<void()> then) {
     Job job;
     for (u32 i = 0; i < count; i++) {
-        if (dcbs && dcb_bytes && dcbs[i] && dcb_bytes[i]) job.buffers.push_back({dcbs[i], dcb_bytes[i] / 4});
+        if (dcbs && dcb_bytes && dcbs[i] && dcb_bytes[i]) {
+            job.buffers.push_back({dcbs[i], dcb_bytes[i] / 4});
+            const u32* p = reinterpret_cast<const u32*>(dcbs[i]);
+            if (in_heap(dcbs[i], dcb_bytes[i] / 4 * 4)) job.draw_copies.emplace_back(p, p + dcb_bytes[i] / 4);
+            else job.draw_copies.emplace_back();
+        }
         if (ccbs && ccb_bytes && ccbs[i] && ccb_bytes[i] && in_heap(ccbs[i], ccb_bytes[i] / 4 * 4)) {
             const u32* p = reinterpret_cast<const u32*>(ccbs[i]);
             job.constants.push_back({ccbs[i], ccb_bytes[i] / 4});

@@ -1401,6 +1401,33 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     and those ten), depth the same, validation clean, all 100 dispatches the same. Draws
     1,826,194 and 1,849,045, flips 3,003 and 3,040 (YEBIS's passes cost about a tenth).
 
+78. **Why it was black: draw buffers rewritten before they were read.** Item 77's next to
+    find. The disagreeing draws weren't it: their pixels were within a unit or two of each
+    other, and the check compares 16-bit floats as integers, so +0 against −0, or a value
+    beside an infinity, counts as tens of thousands of steps. The black came before them.
+    YEBIS's last tone mapping read two of its three textures from a table holding a buffer
+    and a sampler instead. The table was right when the constant engine wrote it out
+    (each stage's resources from register 16 on, copied from the CUE's shadow into
+    constant RAM, then dumped into one of 16 entries of a ring, 512 bytes apart: read
+    from `FUN_015f7840`), but the draw read it about 120 draws later, after the ring
+    had gone round and other draws' tables lay over it. The counters that keep the two
+    engines in step said the constant engine was 4 to 8 ahead; in truth it had 60-odd
+    draws' work still queued. They had drifted at one job (around flip 1,824), whose
+    constant buffer counted 275 and whose draw buffer only 208: the walk of that draw
+    buffer stopped halfway, at words that weren't a packet. The game had written them
+    there after submitting it. It reuses a draw buffer's memory once it thinks the GPU
+    is done with it, and the worker here is often a frame or more behind: some came to
+    be read with 12,885 of their 16,164 dwords already the next frame's. So the draw
+    buffers are copied when submitted, as the constant buffers were (item 76), and the
+    walk reads the copies. (Buffers they call, `INDIRECT_BUFFER`, are still read where
+    they lie; none were seen in these frames.) The counters now stay together, nothing is
+    left queued between jobs, and the cutscene shows: the transfusion, the old man's
+    bandaged face, the subtitles, its depth of field. Its colours aren't right yet (greens
+    too bright, some surfaces too red), and the 3D scene after it, from about flip 2,700,
+    is still nearly black. Title 11 of 14 the same; in game 75 of 80, depth the same,
+    validation clean, all 100 dispatches the same. Draws 2,047,107 and 2,012,867, flips 3,255
+    and 3,221.
+
 ## Files
 
 | Path | |
