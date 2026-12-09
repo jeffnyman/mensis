@@ -36,6 +36,8 @@ struct Io {
     // registers (null where a channel isn't enabled), compressed (two registers of halves),
     // and the lanes it applies to
     virtual void exp(u32 target, const Vec* const regs[4], bool compr, u64 lanes) = 0;
+    // the last export (done) with vm: its exec, the pixels kept (in all the targets)
+    virtual void valid(u64 lanes) { (void)lanes; }
     // v_interp: attribute attr's channel chan for this wave's primitive: its value at the first
     // vertex (p0), and the differences to the second (p10) and third (p20)
     virtual void attr(u32 attr, u32 chan, float& p0, float& p10, float& p20) {

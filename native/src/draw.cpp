@@ -539,6 +539,19 @@ struct PsIo : Io {
         }
     }
 
+    // the colour exports, held until the shader is done: a pixel's lane may be cleared from
+    // the valid mask (the last export's exec, with vm) after it has exported to some targets,
+    // and then none of them is written
+    struct Pending {
+        u32 target;
+        std::array<Vec, 4> v;
+        bool have[4];
+        bool compr;
+        u64 lanes;
+    };
+    std::vector<Pending> pending;
+    u64 valid_lanes = ~0ull;
+
     void exp(u32 target, const Vec* const regs[4], bool compr, u64 lanes) override {
         exported |= lanes;
         if (target == 8 && z_export && regs[0] && !compr) {
@@ -547,6 +560,26 @@ struct PsIo : Io {
             zset |= lanes;
         }
         if (target > 7) return;  // mrtz (depth), null
+        Pending e{target, {}, {}, compr, lanes};
+        for (int k = 0; k < 4; k++)
+            if ((e.have[k] = regs[k] != nullptr)) e.v[size_t(k)] = *regs[k];
+        pending.push_back(std::move(e));
+    }
+    void valid(u64 lanes) override { valid_lanes = lanes; }
+
+    // once the shader has run: the pixels not valid are killed, the rest written
+    void finish() {
+        exported &= valid_lanes;
+        for (const Pending& e : pending) {
+            const Vec* regs[4];
+            for (int k = 0; k < 4; k++) regs[k] = e.have[k] ? &e.v[size_t(k)] : nullptr;
+            write(e.target, regs, e.compr, e.lanes & valid_lanes);
+        }
+        pending.clear();
+        valid_lanes = ~0ull;
+    }
+
+    void write(u32 target, const Vec* const regs[4], bool compr, u64 lanes) {
         const Target& t = targets[target];
         if (!t.count) return;
         u32 cf = (col_format >> (4 * target)) & 15;
@@ -2075,7 +2108,7 @@ std::string gpu_draw(const GpuRegs& r, u32 count, u64 indices, u32 first) {
             io.tri = &t;
             io.exported = 0;
             io.zset = 0;
-            if (ps) run(w, ps, io, mem);
+            if (ps) run(w, ps, io, mem), io.finish();
             else io.exported = covered;  // no shader: nothing killed, no colour
             if (late)
                 for (int l = 0; l < LANES; l++) {

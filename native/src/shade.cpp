@@ -1974,6 +1974,7 @@ Result run(Wave& w, u64 pc, Io& io, const Memory& mem) {
                     regs[k] = &w.v[r];
                 }
                 io.exp(target, regs, compr, w.exec());
+                if (((w0 >> 11) & 1) && ((w0 >> 12) & 1)) io.valid(w.exec());  // done, vm
                 break;
             }
             default:

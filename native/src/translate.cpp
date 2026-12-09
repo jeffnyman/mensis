@@ -1616,6 +1616,10 @@ void Writer::export_op(const Inst& in) {
         line(std::format("if (exec_lo != 0u) {} = vec4({}, {}, {}, {});", to, c[0], c[1], c[2], c[3]));
         return;
     }
+    // the last export (done) with vm: its exec the valid mask, which pixels are kept (in all
+    // the targets, those exported to before too); a shader kills a pixel so, by clearing its
+    // lane in a mask it keeps for that export, with no s_kill or v_cmpx
+    if (((w0 >> 11) & 1) && ((w0 >> 12) & 1)) line("valid = exec_lo != 0u;");
     if (target == 9) {  // null: the pixel is kept, nothing written
         line("if (exec_lo != 0u) exported = true;");
         return;
@@ -1889,7 +1893,7 @@ bool translate_body(Writer& w, const Program& p) {
 std::string registers(const Writer& w, u32 user_count, const std::string& exec, std::map<u32, std::string>& init,
                       const std::map<u32, std::string>& sinit = {}) {
     std::string s = std::format("    uint exec_lo = {}, exec_hi = exec_lo;\n", exec);
-    s += "    uint vcc_lo = 0u, vcc_hi = 0u, m0 = 0u, dummy = 0u;\n    bool scc = false, exported = false;\n";
+    s += "    uint vcc_lo = 0u, vcc_hi = 0u, m0 = 0u, dummy = 0u;\n    bool scc = false, exported = false, valid = true;\n";
     s += "    bool vccu = false;\n";
     for (u32 k : w.shadows) s += std::format("    uint vu{} = 0u;\n", k);
     for (u32 k = 0; k < 104; k++)
@@ -2031,7 +2035,7 @@ Glsl pixel_shader(const Program& p, const PsState& st) {
     s += registers(w, st.user_count, "gl_HelperInvocation ? 0u : 0xffffffffu", init);
     if (w.depth_out) s += "    gl_FragDepth = gl_FragCoord.z;\n";  // (written on every path)
     s += w.body;
-    s += "    if (!exported) discard;\n}\n";
+    s += "    if (!exported || !valid) discard;\n}\n";
     if (st.barycentric) s.insert(s.find('\n') + 1, "#extension GL_EXT_fragment_shader_barycentric : require\n");
     if (w.quad) s.insert(s.find('\n') + 1, "#extension GL_KHR_shader_subgroup_quad : require\n");
     if (s.find("uint64_t") != std::string::npos)

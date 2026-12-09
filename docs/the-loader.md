@@ -1428,6 +1428,28 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     validation clean, all 100 dispatches the same. Draws 2,047,107 and 2,012,867, flips 3,255
     and 3,221.
 
+79. **Why the colours were wrong: pixels killed by the valid mask.** Item 78's next. The
+    old man's hair and beard came out bright red, and strips of the room green. In the
+    G-buffer (the normals target, saved by `--save-from 1950`) the hair and beard were
+    drawn as whole cards, black around the strands, on the GPU and the CPU alike; the
+    lighting made those zero normals red. No shader in the cutscene has `s_kill` or a
+    `v_cmpx`, and alpha to mask (`DB_ALPHA_TO_MASK`) is off; yet twenty run with
+    `DB_SHADER_CONTROL`'s `KILL_ENABLE`. They kill by the **valid mask**: the hair's
+    (`ps 0x2d3b73a00`) keeps its first exec in `s[64:65]`, clears from it the pixels whose
+    alpha is under the cut-off, and puts it back into exec just before its last export
+    (`exp mrt0 ... done vm`); the exports to the other five targets come before, under the
+    old exec (and, if a whole wave is cut, straight after a branch past everything else).
+    On the GPU the last export's exec, with `vm`, says which pixels are kept, in every
+    target; here any pixel that exported anything was kept. Now the translated shader
+    notes that exec (`valid`) and discards a pixel not in it, and the CPU holds a pixel's
+    exports until the shader is done, writing only those of the pixels kept. The hair and
+    beard are grey, the room dark, the cutscene as it should look (the frames as the game
+    shows them, as far as can be told). Late in it (from about flip 2,700) the frames are
+    still almost black: maybe as they should be, not checked yet. Title 11 of 14 the
+    same; in game 76 of 80, depth the same, validation clean, all 100 dispatches the
+    same; the cutscene's own draws (`--save-from 1950`) 63 of 80. Draws 1,998,903 and
+    2,026,824, flips 3,210 and 3,237.
+
 ## Files
 
 | Path | |
