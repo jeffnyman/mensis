@@ -1475,6 +1475,22 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     against the hunter's collar as it turns (perhaps the game's own, against the
     shelves). One of the counters shows 300 for a new character. `check.py` 27 the same.
 
+81. **Why the lights came and went: the worker a frame behind.** Item 80's flicker, with the
+    hunter standing still: saved every flip, a quarter of the frames came out at half the
+    brightness, or less, and now and then one at twice it, always the same few levels
+    (12.7 the usual, then 6.1, 4.9, 9.2, 25), so whole parts of the lighting were missing
+    or doubled. Not the game drawing less: a dark frame has as many draws as the rest. Not
+    occlusion queries (it writes no `ZPASS_DONE` events, only cache flushes), nor the
+    compute queue (55 submissions a run). The same as item 78, a step further: the game
+    writes each frame's data (constants, lights) into memory it takes back once it thinks
+    the GPU is done, and the worker was frames behind. Copying the command buffers (item
+    78) covered the packets, not what they point to. Now a submission that ends in a flip
+    waits until the worker has no other frame waiting: every frame then comes out at the
+    usual level (12.6 to 13.0). (One frame let wait was not enough: a third still dark.)
+    It costs nothing: a run gets slightly further than before. Title 11 of 14 the same; in
+    game 76 of 80, depth the same, validation clean, all 100 dispatches the same;
+    `check.py` 27 the same. Draws 2,120,470 and 2,100,365, flips 3,331 and 3,310.
+
 ## Files
 
 | Path | |

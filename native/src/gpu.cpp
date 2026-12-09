@@ -618,6 +618,7 @@ void work(Queue* q) {
             std::unique_lock lock(q->m);
             q->cv.wait(lock, [&] { return !q->jobs.empty(); });
             job = std::move(q->jobs.front());
+            q->jobs.front().then = nullptr;  // (begun: push's wait counts it no longer)
         }
         u64 number;
         {
@@ -669,8 +670,17 @@ Queue* queue(int id) {
     return q.get();
 }
 
+// A job that ends in a flip waits until the frames before it have been taken up (their jobs
+// begun), so the worker is never more than a frame behind the game. The game writes each
+// frame's data (its constants, its lights) into memory it takes back once it thinks the GPU is
+// done with it; with frames waiting here it wrote the next frame's over them, and lights came
+// and went from frame to frame (the command buffers themselves are copied, Job above).
 void push(Queue* q, Job job) {
-    std::lock_guard lock(q->m);
+    std::unique_lock lock(q->m);
+    if (job.then)
+        q->cv.wait(lock, [&] {
+            return std::none_of(q->jobs.begin(), q->jobs.end(), [](const Job& j) { return j.then != nullptr; });
+        });
     q->jobs.push_back(std::move(job));
     q->cv.notify_all();
 }
