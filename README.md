@@ -55,6 +55,20 @@ and character models rendered from the game's own meshes and textures (`flver.py
 </tr>
 </table>
 
+**The game runs.** The [native loader](docs/the-loader.md) runs the game's own code on a PC,
+on Windows or Linux, and follows its GPU commands, translating its shaders for the PC's GPU.
+It plays the opening cutscene, and from there the hunter can be walked around the clinic.
+Three frames as the loader drew them: the transfusion, the beast rising from the blood, and
+the hunter among the shelves:
+
+<table>
+<tr>
+<td align="center" width="33%"><img src="assets/showcase/loader-cutscene.png" width="280" alt="The opening cutscene: the transfusion"><br><sub>The transfusion</sub></td>
+<td align="center" width="33%"><img src="assets/showcase/loader-beast.png" width="280" alt="The opening cutscene: the beast from the blood, burning"><br><sub>The beast from the blood</sub></td>
+<td align="center" width="33%"><img src="assets/showcase/loader-clinic.png" width="280" alt="The hunter walking in the clinic"><br><sub>The hunter, walking</sub></td>
+</tr>
+</table>
+
 **Together they answer real questions.** Six worked examples so far:
 
 * [What the 1.09 patch changed](docs/the-patch.md): developer tooling switched off, the balance
@@ -88,7 +102,8 @@ and character models rendered from the game's own meshes and textures (`flver.py
   on the CPU, and translated for a PC's GPU, where the title screen runs at the game's own 30
   frames a second; and, with a controller and save data, past the title menu and its
   main menu, the first-time settings of a new game, to character creation, the game's first
-  3D drawing, now all on the PC's GPU too.
+  3D drawing, now all on the PC's GPU too; then the opening cutscene, and the hunter walked
+  around the clinic.
 * [Combat](docs/the-combat.md): what a hit is made of, from the tables: damage, scaling and its
   letter, the stat curve, each move's motion value, stamina, poise and rally ("regain"), and
   which button plays it, from the animations: R1 chain, charged R2, transform attack. And the
@@ -146,7 +161,8 @@ and character models rendered from the game's own meshes and textures (`flver.py
     system call it makes, and the AVX instruction that stops it: what an emulator has to do first.
     Then the same run natively, in C++, with the game's threads and files, the GPU's command
     stream followed, frame after frame, and its shaders run on the CPU, then translated and
-    run on the PC's GPU, and with a controller, past the title screen.
+    run on the PC's GPU, and with a controller, past the title screen, through the opening
+    cutscene, to the hunter walking in the clinic.
 
 For short answers that point into all of these, start with [questions and
 answers](docs/questions-and-answers.md).
@@ -257,8 +273,9 @@ python -I tools/flver.py hunter|hunters <base> <update> <out> …               
 
 Everything the tools produce goes under `work/`, which `.gitignore` excludes: it is the game's
 own data, or derived from it. [Rebuilding `work/`](docs/rebuilding-work.md) recreates it from
-scratch. The only generated pictures in the repository are the eight samples above, in
-`assets/showcase/`, reduced to 256×256.
+scratch. The only generated pictures in the repository are the samples above, in
+`assets/showcase/`: the eight reduced to 256×256, and three of the loader's frames reduced to
+640×360.
 
 | Path | |
 |---|---|
