@@ -86,6 +86,9 @@ struct VsState {
     u32 attributes = 0;  // the pixel shader's
     u32 input_cntl[32] = {};  // SPI_PS_INPUT_CNTL_n: which parameter each of them is
     u64 add_tid = 0;
+    // VGT_INSTANCE_STEP_RATE_0 and 1: v1 and v2 are the instance's number divided by them (v3
+    // the number itself), for the fetch shader's buffers read once in so many instances
+    u32 step_rate[2] = {1, 1};
     std::string key() const;  // all of it, for a translation kept to be used again
 };
 

@@ -35,6 +35,12 @@ struct Texture {
     // pitch / 4 (pitch a multiple of 4), held here
     u32 block = 0;
     std::vector<unsigned char> blocks;
+    // Its mip levels (block-compressed ones): `levels`, each one's blocks after the last's in
+    // blocks, at level_at[l], in rows of (its width + 3) / 4 blocks; level l half the size of
+    // the one before (padded to a power of two), widths and heights in level_size
+    u32 levels = 1;
+    std::vector<size_t> level_at;
+    std::vector<std::pair<u32, u32>> level_size;
     // And some of its layers (format set, in rows) in memory kept on the GPU: copied from
     // there, not from blocks (their place in memory; kept_pitch texels to a row there)
     struct KeptLayer {
@@ -63,6 +69,7 @@ struct Draw {
     // the vertex shader's values and buffers (a uvec4 an element), the console's viewport as
     // the vertex shader applies it (x' = a x + b w for x, y, z), and culling
     std::vector<u32> indices;
+    u32 instances = 1;  // (the vertex shader on the GPU: drawn this many times, gl_InstanceIndex each's number)
     std::string gs;
     std::vector<u32> vs_values;
     std::vector<Buffer> vs_buffers;

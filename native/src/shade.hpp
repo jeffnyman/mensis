@@ -92,12 +92,29 @@ struct Image {
     u64 base = 0;
     u32 dfmt = 0, nfmt = 0, width = 1, height = 1, depth = 1, pitch = 1;
     u32 sel[4] = {4, 5, 6, 7};  // dst_sel: 0 zero, 1 one, 4-7 x y z w
-    u32 tiling = 0, type = 9, base_level = 0, base_array = 0, last_array = 0;
+    u32 tiling = 0, type = 9, base_level = 0, last_level = 0, base_array = 0, last_array = 0;
     // Worked out once an instruction (prepare): the element's size, whether it is a compressed
     // block, the pitch and height in elements, and whether all of it is memory the GPU may read
     u32 bytes = 0, epitch = 0, eheight = 0;
     u64 size = 0;  // the bytes it spans, all its slices, from base
     bool block = false, all_ok = false;
+    // Its mip levels (prepared): where each is from base, its size in texels and in elements
+    // (pitch and height), all its slices; levels the micro-tiled ones have (the 1D modes, the
+    // game's textures as it loads them), each one after the last; others only their first.
+    // levels_ok: all of base_level to last_level in memory the GPU may read (to base + size_levels)
+    struct Level {
+        u64 offset = 0;
+        u32 width = 1, height = 1, epitch = 1, eheight = 1;
+    };
+    Level level(u32 l) const;
+    u32 levels() const;  // how many from base_level, at most to last_level
+    // the levels sampled (on the CPU and the PC's GPU alike): a 2D block-compressed image's,
+    // a power of two in size, all in memory; else the first (base_level's, if in memory)
+    u32 sampled_levels() const;
+    u32 first_level() const;
+    Image at_level(u32 l) const;  // level l alone, as an image of its own (prepared)
+    u64 size_levels = 0;
+    bool levels_ok = false;
     explicit Image(const u32* t);
     Image() = default;
     void prepare(const Memory& mem);

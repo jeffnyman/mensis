@@ -287,8 +287,8 @@ the repository's root, or name the folders with `--app0` (more than once, first 
   console's fast way: each 8x8 tile marked cleared in its HTILE buffer, the console reading a
   cleared tile as the clear value; when every tile is marked so, the loader fills the depth
   buffer with that value (on the GPU, if it is kept there), once for each time the HTILE
-  buffer is written. Not done yet: a depth buffer cleared in part, mip levels past the first,
-  multisampling; the summary counts whatever a run
+  buffer is written. Not done yet: a depth buffer cleared in part, mip levels past the first
+  (but for the game's own textures, 2D and block-compressed: item 82), multisampling; the summary counts whatever a run
   met that wasn't done.
 * **Translating the shaders**, for the PC's GPU (`translate.cpp`). A pixel, vertex or compute shader
   becomes GLSL (`shaders/`, beside its disassembly), which the Vulkan SDK's compiler (shaderc) turns into SPIR-V, the form a GPU takes
@@ -1490,6 +1490,27 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     It costs nothing: a run gets slightly further than before. Title 11 of 14 the same; in
     game 76 of 80, depth the same, validation clean, all 100 dispatches the same;
     `check.py` 27 the same. Draws 2,120,470 and 2,100,365, flips 3,331 and 3,310.
+82. **The streaks on the ceiling: instances, and mip levels.** In the clinic, a band of
+    vertical streaks under the ceiling, and more beside the walls. Already in the G-buffer's
+    normals, and where they were, nothing had been drawn that frame: the streaks were what
+    the memory held. The game draws a room's repeated pieces (arches, the ceiling's ribs,
+    pillars, panels) as instanced draws, about 280 a frame with 2,500 instances among them,
+    and the GPU drew only the first of each, without saying so (the CPU's draws noted it).
+    Now every instance is drawn, on both: the vertex shader is given the instance's number
+    as the hardware gives it (v1 and v2 divided by `VGT_INSTANCE_STEP_RATE_0` and `_1`, v3
+    as it is), on the GPU through `gl_InstanceIndex`, on the CPU each instance's vertices
+    after the last's. The rest of the room appears. On the way, mip levels, which the game's
+    textures all have (tile mode 13, 7 to 13 levels): each level after the one before, half
+    its size (the size padded to a power of two), padded to whole 8x8 tiles of elements;
+    a texture file's 13 levels end exactly at its end. A 2D block-compressed texture, a
+    power of two in size, now goes to the GPU with all its levels, the sampler taking the
+    S#'s mip filter, its levels' range and its bias; the CPU picks and blends the levels the
+    same way (`Image::sampled_levels`). (The streaks weren't that: it fixes shimmering far
+    off.) Title 11 of 14 the same; in game 76 of 80, depth the same, validation clean, all
+    100 dispatches the same; `check.py` 27 the same. Draws 2,120,483 and 2,085,615, flips
+    3,331 and 3,295. One other run stopped at flip 1,821 on a fault in the game's own
+    allocator (thread GXRender, a free block's links overwritten); not seen before, nor in
+    the two runs after it.
 
 ## Files
 

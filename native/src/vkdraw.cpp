@@ -245,7 +245,8 @@ u32 memory_type(u32 bits, VkMemoryPropertyFlags want) {
 }
 
 void barrier(VkCommandBuffer cmd, VkImage image, u32 layers, VkImageLayout from, VkImageLayout to, VkAccessFlags sa,
-             VkAccessFlags da, VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
+             VkAccessFlags da, VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+             u32 levels = 1) {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.srcAccessMask = sa;
     b.dstAccessMask = da;
@@ -253,7 +254,7 @@ void barrier(VkCommandBuffer cmd, VkImage image, u32 layers, VkImageLayout from,
     b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
-    b.subresourceRange = {aspect, 0, 1, 0, layers};
+    b.subresourceRange = {aspect, 0, levels, 0, layers};
     vkCmdPipelineBarrier(cmd, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
@@ -374,7 +375,7 @@ struct GpuImage {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
-    u32 layers = 1;
+    u32 layers = 1, levels = 1;
     VkDeviceSize bytes = 0;
     u64 used = 0;  // the draw that last used it
     u64 version = 0;  // a copy of kept memory's: the version it was copied from
@@ -386,13 +387,13 @@ struct GpuImage {
 };
 
 bool make_image(GpuImage& im, VkImageType type, VkImageViewType view_type, VkFormat format, u32 w, u32 h, u32 depth, u32 layers,
-                VkImageUsageFlags usage, VkComponentMapping swizzle = {}, VkImageCreateFlags flags = 0) {
+                VkImageUsageFlags usage, VkComponentMapping swizzle = {}, VkImageCreateFlags flags = 0, u32 levels = 1) {
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.flags = flags;
     ii.imageType = type;
     ii.format = format;
     ii.extent = {w, h, depth};
-    ii.mipLevels = 1;
+    ii.mipLevels = levels;
     ii.arrayLayers = layers;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -422,9 +423,10 @@ bool make_image(GpuImage& im, VkImageType type, VkImageViewType view_type, VkFor
     VkImageAspectFlags view_aspect = format == VK_FORMAT_D32_SFLOAT_S8_UINT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
                                      : format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                                                                        : VK_IMAGE_ASPECT_COLOR_BIT;
-    vi.subresourceRange = {view_aspect, 0, 1, 0, layers};
+    vi.subresourceRange = {view_aspect, 0, levels, 0, layers};
     vkCreateImageView(g.device, &vi, nullptr, &im.view);
     im.layers = layers;
+    im.levels = levels;
     im.bytes = mr.size;
     return true;
 }
@@ -840,13 +842,18 @@ VkSampler sampler(const u32* s, bool nearest = false) {
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = ((s[2] >> 20) & 3) && !nearest ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     si.minFilter = ((s[2] >> 22) & 3) && !nearest ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    // the mip filter (none: the first level only; point; linear), the levels it may choose
+    // from (unsigned 4.8), and the bias (signed 6.8); a texture with one level has only it
+    u32 mip = (s[2] >> 26) & 3;
+    si.mipmapMode = mip == 2 && !nearest ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.minLod = mip ? float(s[1] & 0xfff) / 256 : 0;
+    si.mipLodBias = float(std::int32_t(s[2] << 18) >> 18) / 256;
     si.addressModeU = address_mode(s[0] & 7);
     si.addressModeV = address_mode((s[0] >> 3) & 7);
     si.addressModeW = address_mode((s[0] >> 6) & 7);
     u32 border = (s[3] >> 30) & 3;
     si.borderColor = border == 2 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : border == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    si.maxLod = 0;
+    si.maxLod = mip ? float((s[1] >> 12) & 0xfff) / 256 : 0;
     VkSampler v = VK_NULL_HANDLE;
     vkCreateSampler(g.device, &si, nullptr, &v);
     k.samplers[key] = v;
@@ -1401,7 +1408,8 @@ struct Textures {
             GpuImage& im = t.key.empty() ? unkept[i] : k.textures[t.key];
             if (!make_image(im, three ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
                             three ? VK_IMAGE_VIEW_TYPE_3D : t.type == 11 || t.type == 12 || t.type == 13 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, f,
-                            t.width, t.height, three ? t.layers : 1, layers, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, map)) {
+                            t.width, t.height, three ? t.layers : 1, layers, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, map, 0,
+                            t.levels)) {
                 if (!t.key.empty()) k.textures.erase(t.key);
                 why = "out of GPU memory";
                 return false;
@@ -1506,13 +1514,25 @@ struct Textures {
             const Texture& t = ts[i];
             GpuImage& im = *images[i];
             barrier(cmd, im.image, im.layers, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, T);
-            VkBufferImageCopy c{};
-            c.bufferOffset = at_texels[i];
-            c.bufferRowLength = t.format ? t.pitch : 0;
-            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, im.layers};
-            c.imageExtent = {t.width, t.height, t.type == 10 ? t.layers : 1};
-            vkCmdCopyBufferToImage(cmd, k.upload.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, T, VK_IMAGE_ASPECT_COLOR_BIT, im.levels);
+            if (t.levels > 1) {  // a block-compressed one's levels, one after another
+                std::vector<VkBufferImageCopy> cs(t.levels);
+                for (u32 l = 0; l < t.levels; l++) {
+                    auto [w, h] = t.level_size[l];
+                    cs[l].bufferOffset = at_texels[i] + t.level_at[l];
+                    cs[l].bufferRowLength = (w + 3) / 4 * 4;
+                    cs[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, im.layers};
+                    cs[l].imageExtent = {w, h, 1};
+                }
+                vkCmdCopyBufferToImage(cmd, k.upload.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t.levels, cs.data());
+            } else {
+                VkBufferImageCopy c{};
+                c.bufferOffset = at_texels[i];
+                c.bufferRowLength = t.format ? t.pitch : 0;
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, im.layers};
+                c.imageExtent = {t.width, t.height, t.type == 10 ? t.layers : 1};
+                vkCmdCopyBufferToImage(cmd, k.upload.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+            }
             if (!kept_from[i].empty()) {  // its layers in kept memory, over what went up for them
                 barrier(cmd, im.image, im.layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, T, T);
@@ -1549,7 +1569,7 @@ struct Textures {
             }
             barrier(cmd, im.image, im.layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, T,
-                    stages);
+                    stages, VK_IMAGE_ASPECT_COLOR_BIT, im.levels);
         }
     }
 };
@@ -1871,7 +1891,7 @@ bool draw(Draw& d, std::string& why) {
     if (gpu_vertices) {
         vkCmdPushConstants(cmd, k.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof d.viewport, d.viewport);
         vkCmdBindIndexBuffer(cmd, k.upload.buffer, at_indices, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, u32(d.indices.size()), 1, 0, 0, 0);
+        vkCmdDrawIndexed(cmd, u32(d.indices.size()), std::max(d.instances, 1u), 0, 0, 0);
     } else {
         vkCmdBindVertexBuffers(cmd, 0, 1, &k.upload.buffer, &at_vertices);
         vkCmdDraw(cmd, u32(d.vertices.size() / ((1 + d.attributes) * 4)), 1, 0, 0);

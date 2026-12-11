@@ -715,7 +715,7 @@ std::string PsState::key() const {
 }
 
 std::string VsState::key() const {
-    std::string k = std::format("{}:{}:{:x}", user_count, attributes, add_tid);
+    std::string k = std::format("{}:{}:{:x}:{}:{}", user_count, attributes, add_tid, step_rate[0], step_rate[1]);
     for (u32 c : input_cntl) k += std::format(":{:x}", c);
     return k;
 }
@@ -1929,7 +1929,11 @@ Glsl vertex_shader(const Program& p, const VsState& vs) {
     for (u32 a = 0; a < vs.attributes; a++) s += std::format("layout(location = {}) out vec4 a{};\n", a, a);
     s += HELPERS;
     s += "\nvoid main() {\n";
-    std::map<u32, std::string> init = {{0, "uint(gl_VertexIndex)"}};  // v0: the vertex's index
+    // v0: the vertex's index; v1, v2: the instance's, divided by the step rates; v3: the instance's
+    std::map<u32, std::string> init = {{0, "uint(gl_VertexIndex)"},
+                                       {1, std::format("uint(gl_InstanceIndex) / {}u", std::max(vs.step_rate[0], 1u))},
+                                       {2, std::format("uint(gl_InstanceIndex) / {}u", std::max(vs.step_rate[1], 1u))},
+                                       {3, "uint(gl_InstanceIndex)"}};
     s += registers(w, vs.user_count, "0xffffffffu", init);
     s += "    vec4 pos = vec4(0.0, 0.0, 0.0, 1.0);\n";
     for (u32 k = 0; k < 32; k++) s += std::format("    vec4 P{} = vec4(0.0);\n", k);

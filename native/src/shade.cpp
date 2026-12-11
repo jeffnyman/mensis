@@ -263,6 +263,7 @@ Image::Image(const u32* t) {
     height = ((t[2] >> 14) & 0x3fff) + 1;
     for (int c = 0; c < 4; c++) sel[c] = (t[3] >> (3 * c)) & 7;
     base_level = (t[3] >> 12) & 0xf;
+    last_level = (t[3] >> 16) & 0xf;
     tiling = (t[3] >> 20) & 0x1f;
     type = (t[3] >> 28) & 0xf;
     depth = (t[4] & 0x1fff) + 1;
@@ -313,6 +314,58 @@ void Image::prepare(const Memory& mem) {
     size = micro ? (u64(epitch) + 7) / 8 * ((u64(eheight) + 7) / 8) * 64 * bytes * slices
                  : u64(epitch) * ((u64(eheight) + 7) / 8 * 8) * bytes * slices;
     all_ok = bytes && mem.ok(base, size);
+    u32 n = levels();
+    size_levels = n > 1 || base_level ? level(base_level + n - 1).offset : size;
+    if (n > 1 || base_level) {  // the last level's end
+        Level last = level(base_level + n - 1);
+        size_levels += (u64(last.epitch) + 7) / 8 * ((u64(last.eheight) + 7) / 8) * 64 * bytes * slices;
+    }
+    levels_ok = bytes && mem.ok(base, size_levels);
+}
+
+u32 Image::sampled_levels() const {
+    auto pow2 = [](u32 v) { return v && !(v & (v - 1)); };
+    u32 n = levels();
+    return n > 1 && block && type == 9 && levels_ok && pow2(width) && pow2(height) ? n : 1;
+}
+
+u32 Image::first_level() const { return sampled_levels() > 1 || (base_level && levels_ok) ? base_level : 0; }
+
+Image Image::at_level(u32 l) const {
+    Image o = *this;
+    Level lv = level(l);
+    o.base = base + lv.offset;
+    o.width = lv.width, o.height = lv.height, o.pitch = lv.width;
+    o.epitch = lv.epitch, o.eheight = lv.eheight;
+    o.base_level = o.last_level = 0;
+    o.size = o.size_levels = size_levels > lv.offset ? size_levels - lv.offset : 0;
+    o.all_ok = o.levels_ok = levels_ok;
+    return o;
+}
+
+u32 Image::levels() const {
+    bool micro = tiling == 5 || tiling == 9 || tiling == 13 || tiling == 19;
+    if (!micro || last_level <= base_level || type == 10) return 1;  // (3D images' levels: not done)
+    return last_level - base_level + 1;
+}
+
+// Level l of a micro-tiled image: level 0 at base, as the T# gives it (its pitch); each one
+// after it half the one before, of the image's size padded to a power of two (at least 1),
+// padded to whole 8x8 tiles of elements, all its slices; each straight after the last (their
+// sizes are whole tiles, 512 bytes or more, so as aligned as the GPU needs them)
+Image::Level Image::level(u32 l) const {
+    auto pow2 = [](u32 v) { u32 p = 1; while (p < v) p <<= 1; return p; };
+    u64 slices = std::max({depth, last_array + 1, type == 11 ? 6u : 1u});
+    Level out;
+    out.width = width, out.height = height, out.epitch = epitch, out.eheight = eheight;
+    for (u32 k = 1; k <= l; k++) {
+        out.offset += (u64(out.epitch) + 7) / 8 * ((u64(out.eheight) + 7) / 8) * 64 * bytes * slices;
+        out.width = std::max(1u, pow2(width) >> k);
+        out.height = std::max(1u, pow2(height) >> k);
+        out.epitch = block ? (out.width + 3) / 4 : out.width;
+        out.eheight = block ? (out.height + 3) / 4 : out.height;
+    }
+    return out;
 }
 
 namespace {
@@ -391,7 +444,15 @@ struct Sampler {
         mag = (s[2] >> 20) & 3;
         min = (s[2] >> 22) & 3;
         border = (s[3] >> 30) & 3;
+        mip = (s[2] >> 26) & 3;
+        min_lod = float(s[1] & 0xfff) / 256;
+        max_lod = float((s[1] >> 12) & 0xfff) / 256;
+        lod_bias = float(std::int32_t(s[2] << 18) >> 18) / 256;
     }
+    // the mip filter (0 none: the first level; 1 point; 2 linear), the levels it may choose
+    // from, and the bias added to the level worked out
+    u32 mip = 0;
+    float min_lod = 0, max_lod = 0, lod_bias = 0;
 };
 
 // One texel of slice `slice`, as the shader would see it before dst_sel: floats, or integers
@@ -1609,7 +1670,8 @@ void image_op(Wave& w, const Memory& mem, u32 w0, u32 w1) {
     float W = float(t.width), H = float(t.height);
     // implicit level of detail: from the 2x2 quad's differences in the coordinates
     std::array<float, LANES> lod{};
-    if (!lod_given && !zero_lod && s.mag != s.min) {  // it only picks the filter
+    u32 levels = t.sampled_levels();
+    if (!lod_given && !zero_lod && (s.mag != s.min || levels > 1)) {  // the filter, and the level
         for (int q = 0; q < LANES; q += 4) {
             float u0 = f(vaddr_at(r_coords, q)), v0 = n > 1 ? f(vaddr_at(r_coords + 1, q)) : 0;
             float dudx, dvdx, dudy, dvdy;
@@ -1658,8 +1720,31 @@ void image_op(Wave& w, const Memory& mem, u32 w0, u32 w1) {
             ty += float(std::int32_t(sext((o >> 8) & 0x3f, 6)));
         }
         float level = lod_given ? f(vaddr_at(r_lod, ln)) : zero_lod ? 0 : lod[size_t(ln)];
-        if (lod_given && level >= 1) note("images' mip levels past the first");
+        if (lod_given && level >= 1 && levels == 1) note("images' mip levels past the first");
+        // as Vulkan has it: the sampler's bias and range, then the filter by the level, and
+        // the level (or the two, blended) of those there are
+        if (s.mip) level = std::clamp(level + s.lod_bias, s.min_lod, std::max(s.min_lod, s.max_lod));
+        else level = std::min(level + s.lod_bias, 0.0f);
         u32 filter = level <= 0 ? s.mag : s.min;
+        if (((levels > 1 && s.mip) || t.first_level()) && !gather && !compare) {
+            float d = s.mip ? std::clamp(level, 0.0f, float(levels - 1)) : 0;
+            u32 l0 = s.mip == 2 ? u32(std::floor(d)) : u32(std::ceil(d + 0.5f)) - 1;
+            float fr = s.mip == 2 ? d - float(l0) : 0;
+            u32 a[4], b2[4], out[4];
+            auto at_level = [&](u32 l, u32 o[4]) {
+                Image tl = t.at_level(t.first_level() + l);
+                float lx = normalized ? x * float(tl.width) : tx, ly = normalized ? y * float(tl.height) : ty;
+                filtered(tl, mem, s, filter, lx, ly, slice, o);
+            };
+            at_level(l0, a);
+            if (fr > 0 && l0 + 1 < levels) {
+                at_level(l0 + 1, b2);
+                for (int c = 0; c < 4; c++) a[c] = u(f(a[c]) * (1 - fr) + f(b2[c]) * fr);
+            }
+            swizzle(t.sel, is_int(t.nfmt), a, out);
+            write_out(ln, out);
+            continue;
+        }
         u32 raw[4], out[4];
         if (gather) {
             int comp = dmask ? std::countr_zero(dmask) : 0;

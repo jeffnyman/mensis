@@ -1005,6 +1005,7 @@ bool gpu_vertices(vkdraw::Draw& d, std::string& why, const GpuRegs& r, u64 vs, u
     for (u32 k = 0; k < 32; k++) st.input_cntl[k] = reg(r, 0x191 + k, k);
     for (size_t k = 0; k < vals.buffers.size() && k < 64; k++)
         if ((vals.buffers[k].v[3] >> 23) & 1) st.add_tid |= 1ull << k;
+    st.step_rate[0] = reg(r, 0x2a8, 1), st.step_rate[1] = reg(r, 0x2a9, 1);
     // the program, as decoded (its fetch shader's code included), and the state: translated once
     u64 code_hash = 0x9e3779b97f4a7c15ull;
     for (const auto& in : prog.code) code_hash = (code_hash ^ in.w0 ^ (u64(in.w1) << 32) ^ (u64(in.lit) << 16)) * 0x100000001b3ull;
@@ -1051,6 +1052,7 @@ bool gpu_vertices(vkdraw::Draw& d, std::string& why, const GpuRegs& r, u64 vs, u
     d.vs_id = g.id;
     d.vs_values = std::move(vals.u);
     d.cull = reg(r, 0x205, 0);
+    d.instances = std::max(r.instances, 1u);
     return true;
 }
 
@@ -1094,6 +1096,7 @@ std::vector<const translate::Values::Image*> sort_images(const std::vector<trans
 // The textures a draw's or a dispatch's shader reads, from their descriptors
 bool textures_for(const std::vector<const translate::Values::Image*>& unique, const Memory& mem, std::vector<vkdraw::Texture>& out,
                   std::string& why) {
+
     // the textures: 8-bit RGBA in rows as it is in memory, else each texel as the CPU's
     // interpreter reads it, which is kept on the GPU under a hash of the memory it reads
     for (const translate::Values::Image* one : unique) {
@@ -1160,13 +1163,18 @@ bool textures_for(const std::vector<const translate::Values::Image*>& unique, co
         if (bc) {
             tx.format = bc;
             tx.block = ti.bytes;
-            u32 across = (ti.width + 3) / 4, down = (ti.height + 3) / 4;
-            tx.pitch = across * 4;
+            // its mip levels, from base_level, as the CPU samples them (Image::sampled_levels:
+            // a power of two in size, so the levels the PC's GPU makes of it are the same sizes)
+            u32 levels = ti.sampled_levels(), first = ti.first_level();
+            Image::Level l0 = ti.level(first);
+            tx.width = l0.width, tx.height = l0.height;
+            tx.pitch = (tx.width + 3) / 4 * 4;
+            tx.levels = levels;
             for (int c = 0; c < 4; c++) tx.swizzle[c] = ti.sel[c];
             {
                 Timer hashing(g_texture_hash_ns);
                 u64 before = g_hashed_bytes;
-                u64 h = memory_stamp(ti.base, ti.size);
+                u64 h = memory_stamp(ti.base, levels > 1 || first ? ti.size_levels : ti.size);
                 g_texture_hash_bytes += g_hashed_bytes - before;
                 tx.key = std::format("bc:{:x}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}:{:x}", im.t[0], im.t[1], im.t[2], im.t[3], im.t[4],
                                      im.t[5], im.t[6], im.t[7], h);
@@ -1174,12 +1182,23 @@ bool textures_for(const std::vector<const translate::Values::Image*>& unique, co
             if (!vkdraw::has_texture(tx.key)) {
                 Timer sending(g_texture_blocks_ns);
                 g_texture_blocks++;
-                tx.blocks.resize(size_t(across) * down * ti.bytes);
+                size_t total = 0;
+                for (u32 l = 0; l < levels; l++) {
+                    Image::Level lv = ti.level(first + l);
+                    tx.level_at.push_back(total);
+                    tx.level_size.push_back({lv.width, lv.height});
+                    total += size_t((lv.width + 3) / 4) * ((lv.height + 3) / 4) * ti.bytes;
+                }
+                tx.blocks.resize(total);
                 unsigned char* o = tx.blocks.data();
-                for (u32 y = 0; y < down; y++)
-                    for (u32 x = 0; x < across; x++, o += ti.bytes)
-                        std::memcpy(o, reinterpret_cast<const void*>(element_address(ti.base, ti.tiling, ti.bytes, ti.epitch, ti.eheight, x, y, 0)),
-                                    ti.bytes);
+                for (u32 l = 0; l < levels; l++) {
+                    Image::Level lv = ti.level(first + l);
+                    u32 la = (lv.width + 3) / 4, ld = (lv.height + 3) / 4;
+                    for (u32 y = 0; y < ld; y++)
+                        for (u32 x = 0; x < la; x++, o += ti.bytes)
+                            std::memcpy(o, reinterpret_cast<const void*>(element_address(ti.base + lv.offset, ti.tiling, ti.bytes, lv.epitch, lv.eheight, x, y, 0)),
+                                        ti.bytes);
+                }
             }
             out.push_back(std::move(tx));
             continue;
@@ -1848,13 +1867,15 @@ std::string gpu_draw(const GpuRegs& r, u32 count, u64 indices, u32 first) {
     auto vs0 = std::chrono::steady_clock::now();
     Vertices out;
     out.params = ((reg(r, 0x1b1, 0) >> 1) & 0x1f) + 1;
+    // each instance's vertices after the one before's, n of them (v1 and v2 its number divided
+    // by the step rates, v3 the number)
     size_t n = count + (rects ? count / 3 : 0);
-    out.pos.assign(n * 4, 0);
-    out.param.assign(n * out.params * 4, 0);
-    u32 vs_user = (r.sh[0x4b] >> 1) & 0x1f;
     u32 instances = std::max(r.instances, 1u);
-    if (instances > 1) note("instanced draws (only the first instance drawn)");
-    {
+    out.pos.assign(n * instances * 4, 0);
+    out.param.assign(n * instances * out.params * 4, 0);
+    u32 vs_user = (r.sh[0x4b] >> 1) & 0x1f;
+    u32 step0 = std::max(reg(r, 0x2a8, 1), 1u), step1 = std::max(reg(r, 0x2a9, 1), 1u);
+    for (u32 inst = 0; inst < instances; inst++) {
         Wave w;
         VsIo io(out);
         for (u32 at = 0; at < count; at += LANES) {
@@ -1863,15 +1884,16 @@ std::string gpu_draw(const GpuRegs& r, u32 count, u64 indices, u32 first) {
             u32 lanes = std::min<u32>(LANES, count - at);
             for (u32 l = 0; l < lanes; l++) {
                 w.v[0][l] = index[at + l] + reg(r, 0x102, 0);  // VGT_INDX_OFFSET
-                w.v[1][l] = w.v[2][l] = w.v[3][l] = 0;  // the instance
+                w.v[1][l] = inst / step0, w.v[2][l] = inst / step1, w.v[3][l] = inst;
             }
             w.set_exec(lanes == 64 ? ~0ull : (1ull << lanes) - 1);
-            io.first = at;
+            io.first = u32(inst * n + at);
             run(w, vs, io, mem);
         }
     }
     if (rects)  // the fourth corner: b + c - a
-        for (size_t k = 0, extra = count; k + 2 < count; k += 3, extra++) {
+        for (size_t base = 0; base < n * instances; base += n)
+        for (size_t k = base, extra = base + count; k + 2 < base + count; k += 3, extra++) {
             for (int c = 0; c < 4; c++)
                 out.pos[extra * 4 + size_t(c)] = out.pos[(k + 1) * 4 + size_t(c)] + out.pos[(k + 2) * 4 + size_t(c)] - out.pos[k * 4 + size_t(c)];
             for (size_t p = 0; p < out.params * 4; p++) {
@@ -1963,11 +1985,12 @@ std::string gpu_draw(const GpuRegs& r, u32 count, u64 indices, u32 first) {
         clipped++;
         for (size_t k = 1; k + 1 < poly.size(); k++) triangle(poly[0], poly[k], poly[k + 1]);
     };
-    for (size_t k = 0; k < tris_in.size(); k++) {
-        auto [a, b, c] = tris_in[k];
-        add(a, b, c);
-        if (rects) add(b, count + k, c);
-    }
+    for (size_t base = 0; base < n * instances; base += n)
+        for (size_t k = 0; k < tris_in.size(); k++) {
+            auto [a, b, c] = tris_in[k];
+            add(base + a, base + b, base + c);
+            if (rects) add(base + b, base + count + k, base + c);
+        }
     if (behind) note("triangles with a vertex behind the eye, positions not divided by w (skipped)", behind);
     g_clipped += clipped;
     g_triangles += tris.size();
