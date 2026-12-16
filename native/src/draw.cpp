@@ -984,6 +984,247 @@ struct PrepareParts {
     ~PrepareParts() { to(nullptr); }
 };
 
+// ---- tessellation ----
+//
+// A tessellated draw: its vertices the patches' control points. The CPU runs the LS (the
+// vertex shader then) and the HS (the hull shader) as the hardware does, a group of patches at
+// a time (VGT_LS_HS_CONFIG: patches in a group, control points in and out) sharing an LDS; the
+// HS's buffer stores are its tessellation factors, which the tessellator turns into each
+// patch's points (u, v) and triangles. The domain shader, in the vertex shader's place, is
+// then run as one, once a point: v0-v3 u, v (their bits), the patch in its group, the patch;
+// its LDS its group's. On the GPU too (translate::VsState::domain), the points and the LDS in
+// two buffers, so both draw the same triangles.
+struct Tess {
+    std::vector<u32> points;  // 8 a point: v0-v3, then where its group's LDS starts (dwords), 0, 0, 0
+    std::vector<std::array<size_t, 3>> tris;
+    std::vector<std::vector<unsigned char>> lds;  // each group's
+    std::vector<size_t> group_first;  // each group's first point
+    u32 lds_dwords = 0;  // a group's
+};
+const Tess* g_tess = nullptr;  // the draw's, while it is set up (under g_draw_lock)
+
+struct NullIo : Io {
+    void exp(u32, const Vec* const[4], bool, u64) override {}
+};
+
+// Waves of one group, to the end, each to its s_barrier before any goes past it
+void run_group(std::vector<Wave>& waves, u64 pc, Io& io, const Memory& mem) {
+    std::vector<u64> at(waves.size(), pc);
+    std::vector<bool> done(waves.size(), false);
+    for (bool any = true; any;) {
+        any = false;
+        for (size_t k = 0; k < waves.size(); k++) {
+            if (done[k]) continue;
+            Result res = run(waves[k], at[k], io, mem);
+            if (res.stop == Stop::barrier) at[k] = res.pc, any = true;
+            else done[k] = true;
+        }
+    }
+}
+
+// One patch's points (u, v) and triangles (anticlockwise, v upwards), from its factors as the
+// spacing rounds them: a quad's (outer: the edges u = 0, v = 0, u = 1, v = 1; inner: along u,
+// along v) or a triangle's (outer: u = 0, v = 0, w = 0; inner). Rings, the outermost the
+// edges as the outer factors divide them, each inner one the inner factors' less two
+// segments a side, joined to the one outside it; then what is left in the middle.
+// (Fractional spacing is taken as the odd or even whole number above it.)
+void tess_patch(u32 type, u32 part, const float* outer, const float* inner, std::vector<std::array<float, 2>>& pts,
+                std::vector<std::array<size_t, 3>>& tris) {
+    std::map<std::pair<float, float>, size_t> at;
+    auto point = [&](float u, float v) {
+        auto [it, added] = at.emplace(std::make_pair(u, v), pts.size());
+        if (added) pts.push_back({u, v});
+        return it->second;
+    };
+    auto segs = [&](float f) {
+        u32 n = u32(std::clamp(std::ceil(f), 1.0f, 64.0f));
+        if (part == 1) n = std::bit_ceil(n);
+        if (part == 2 && n % 2 == 0) n++;
+        if (part == 3 && n % 2 == 1) n++;
+        return std::min(n, 64u);
+    };
+    using P = std::array<float, 2>;
+    auto side = [&](P a, P b, u32 c) {  // c + 1 points from a to b (one, if c is 0)
+        std::vector<size_t> s;
+        for (u32 i = 0; i <= c; i++) {
+            if (i == c) s.push_back(point(b[0], b[1]));
+            else s.push_back(point(a[0] + (b[0] - a[0]) * float(i) / float(c), a[1] + (b[1] - a[1]) * float(i) / float(c)));
+        }
+        return s;
+    };
+    // the triangles between a side of a ring (A) and the same side of the next one in (B)
+    auto zip = [&](const std::vector<size_t>& A, const std::vector<size_t>& B) {
+        size_t a = A.size() - 1, b = B.size() - 1, i = 0, j = 0;
+        while (i < a || j < b) {
+            if (j == b || (i < a && (i + 1) * b <= (j + 1) * a)) tris.push_back({A[i], A[i + 1], B[j]}), i++;
+            else tris.push_back({A[i], B[j + 1], B[j]}), j++;
+        }
+    };
+    u32 bump = part == 2 ? 3 : 2;  // an inner factor of 1 with an outer one over it, as 1 + e
+    if (type == 2) {
+        u32 o[4] = {segs(outer[0]), segs(outer[1]), segs(outer[2]), segs(outer[3])}, m = segs(inner[0]), n = segs(inner[1]);
+        bool ones = o[0] == 1 && o[1] == 1 && o[2] == 1 && o[3] == 1;
+        if (m == 1 && n == 1 && ones) {
+            size_t a = point(0, 0), b = point(1, 0), c = point(1, 1), d = point(0, 1);
+            tris.push_back({a, b, c}), tris.push_back({a, c, d});
+            return;
+        }
+        if (m == 1) m = bump;
+        if (n == 1) n = bump;
+        // the sides, anticlockwise: v = v0, u = u1, v = v1, u = u0
+        auto ring = [&](float u0, float u1, float v0, float v1, const u32 c[4]) {
+            return std::array<std::vector<size_t>, 4>{side({u0, v0}, {u1, v0}, c[0]), side({u1, v0}, {u1, v1}, c[1]),
+                                                      side({u1, v1}, {u0, v1}, c[2]), side({u0, v1}, {u0, v0}, c[3])};
+        };
+        u32 c0[4] = {o[1], o[2], o[3], o[0]};
+        auto prev = ring(0, 1, 0, 1, c0);
+        for (u32 k = 1;; k++) {
+            u32 M = m - 2 * k, N = n - 2 * k;
+            float u0 = float(k) / float(m), u1 = 1 - u0, v0 = float(k) / float(n), v1 = 1 - v0;
+            if (2 * k > m || 2 * k > n) break;
+            u32 c[4] = {M, N, M, N};
+            auto next = ring(u0, u1, v0, v1, c);
+            for (int s = 0; s < 4; s++) zip(prev[size_t(s)], next[size_t(s)]);
+            if (M == 0 || N == 0) break;
+            if (M == 1 || N == 1) {  // a row of cells left
+                for (u32 y = 0; y < N; y++)
+                    for (u32 x = 0; x < M; x++) {
+                        auto U = [&](u32 i) { return i == M ? u1 : u0 + (u1 - u0) * float(i) / float(M); };
+                        auto V = [&](u32 i) { return i == N ? v1 : v0 + (v1 - v0) * float(i) / float(N); };
+                        size_t a = point(U(x), V(y)), b = point(U(x + 1), V(y)), cc = point(U(x + 1), V(y + 1)), d = point(U(x), V(y + 1));
+                        tris.push_back({a, b, cc}), tris.push_back({a, cc, d});
+                    }
+                break;
+            }
+            prev = next;
+        }
+        return;
+    }
+    // a triangle: corners (1, 0) (u), (0, 1) (v), (0, 0) (w); its sides w = 0, u = 0, v = 0
+    u32 o[3] = {segs(outer[0]), segs(outer[1]), segs(outer[2])}, n = segs(inner[0]);
+    if (n == 1 && o[0] == 1 && o[1] == 1 && o[2] == 1) {
+        tris.push_back({point(1, 0), point(0, 1), point(0, 0)});
+        return;
+    }
+    if (n == 1) n = bump;
+    auto ring = [&](float d, u32 c[3]) {  // the ring whose corners are d from the edges (barycentric)
+        P a{1 - 2 * d, d}, b{d, 1 - 2 * d}, cc{d, d};
+        return std::array<std::vector<size_t>, 3>{side(a, b, c[0]), side(b, cc, c[1]), side(cc, a, c[2])};
+    };
+    u32 c0[3] = {o[2], o[0], o[1]};
+    auto prev = ring(0, c0);
+    for (u32 k = 1; 2 * k <= n; k++) {
+        u32 S = n - 2 * k, c[3] = {S, S, S};
+        auto next = ring(float(2 * k) / float(3 * n), c);
+        for (int s = 0; s < 3; s++) zip(prev[size_t(s)], next[size_t(s)]);
+        if (S == 0) break;
+        if (S == 1) {
+            tris.push_back({next[0][0], next[1][0], next[2][0]});
+            break;
+        }
+        prev = next;
+    }
+}
+
+// The patches of a tessellated draw (its control points' indices): their points and
+// triangles, into t; else why not (as gpu_draw says it)
+std::string tessellate(const GpuRegs& r, const std::vector<u32>& index, const Memory& mem, Tess& t) {
+    u32 cfg = reg(r, 0x2d6, 0), per = cfg & 0xff, in_cp = (cfg >> 8) & 0x3f, out_cp = (cfg >> 14) & 0x3f;
+    u32 tf = reg(r, 0x2db, 0), type = tf & 3, part = (tf >> 2) & 7, topo = (tf >> 5) & 7;
+    if (!per || !in_cp) return "(tessellation, its configuration not set: not drawn)";
+    if (type != 1 && type != 2) {
+        note("tessellation of isolines");
+        return "(tessellation of isolines: not drawn)";
+    }
+    if (topo != 2 && topo != 3) {
+        note("tessellation into points or lines");
+        return "(tessellation into points or lines: not drawn)";
+    }
+    if (part >= 2) note("tessellation with fractional spacing (as the odd or even whole number above)");
+    u64 ls = program(r, 0x148), hs = program(r, 0x108);
+    if (!ls || !hs) return "(tessellation without its LS or HS: not drawn)";
+    float hi = regf(r, 0x286, 64), lo = regf(r, 0x287, 1);
+    u32 ls_user = std::min((r.sh[0x14b] >> 1) & 31, 16u), hs_user = std::min((r.sh[0x10b] >> 1) & 31, 16u);
+    bool offchip = (r.sh[0x10b] >> 7) & 1;
+    u32 lds_bytes = ((r.sh[0x14b] >> 7) & 0x1ff) * 512;
+    if (!lds_bytes || lds_bytes > 65536) lds_bytes = 65536;
+    t.lds_dwords = lds_bytes / 4;
+    u32 patches = u32(index.size() / in_cp), factors = type == 2 ? 6 : 4;
+    u32 outputs = std::max(out_cp, 1u);
+    NullIo io;
+    for (u32 p0 = 0, g = 0; p0 < patches; p0 += per, g++) {
+        u32 n = std::min(per, patches - p0);
+        t.lds.emplace_back(lds_bytes, 0);
+        std::vector<unsigned char>& lds = t.lds.back();
+        // the LS: the group's control points (v0 the vertex's index, v1 its place in the group)
+        std::vector<Wave> waves;
+        u32 verts = n * in_cp;
+        for (u32 at = 0; at < verts; at += LANES) {
+            Wave& w = waves.emplace_back();
+            for (u32 k = 0; k < ls_user; k++) w.s[k] = r.sh[0x14c + k];
+            u32 lanes = std::min<u32>(LANES, verts - at);
+            for (u32 l = 0; l < lanes; l++) {
+                w.v[0][l] = index[size_t(p0) * in_cp + at + l] + reg(r, 0x102, 0);
+                w.v[1][l] = at + l;
+            }
+            w.set_exec(lanes == 64 ? ~0ull : (1ull << lanes) - 1);
+            w.lds = &lds;
+        }
+        run_group(waves, ls, io, mem);
+        // the HS: each patch's output control points (v0 the patch, v1 its place in the group
+        // and the point's), its factors stored at the offset after its user SGPRs (0 here: each
+        // group's read before the next)
+        waves.clear();
+        u32 threads = n * outputs;
+        for (u32 at = 0; at < threads; at += LANES) {
+            Wave& w = waves.emplace_back();
+            for (u32 k = 0; k < hs_user; k++) w.s[k] = r.sh[0x10c + k];
+            w.s[hs_user] = 0;
+            if (offchip) w.s[hs_user + 1] = 0;
+            u32 lanes = std::min<u32>(LANES, threads - at);
+            for (u32 l = 0; l < lanes; l++) {
+                u32 i = at + l, patch = i / outputs, cp = i % outputs;
+                w.v[0][l] = p0 + patch;
+                w.v[1][l] = patch | (cp << 8);
+            }
+            w.set_exec(lanes == 64 ? ~0ull : (1ull << lanes) - 1);
+            w.lds = &lds;
+        }
+        std::vector<std::pair<u64, u32>> stores;
+        g_stores = &stores;
+        run_group(waves, hs, io, mem);
+        g_stores = nullptr;
+        if (stores.empty()) return "(tessellation: the hull shader stored no factors: not drawn)";
+        u64 base = stores[0].first;
+        for (auto& s : stores) base = std::min(base, s.first);
+        t.group_first.push_back(t.points.size() / 8);
+        for (u32 p = 0; p < n; p++) {
+            float f[6] = {};
+            for (u32 k = 0; k < factors; k++) {
+                u64 a = base + (u64(p) * factors + k) * 4;
+                if (mem.ok(a, 4)) std::memcpy(&f[k], reinterpret_cast<const void*>(a), 4);
+            }
+            u32 outer = type == 2 ? 4 : 3;
+            bool culled = false;
+            for (u32 k = 0; k < outer; k++) culled |= !(f[k] > 0);
+            if (culled) continue;
+            for (u32 k = 0; k < factors; k++) f[k] = std::clamp(f[k], lo, hi);
+            std::vector<std::array<float, 2>> pts;
+            std::vector<std::array<size_t, 3>> tris;
+            tess_patch(type, part, f, f + outer, pts, tris);
+            size_t first = t.points.size() / 8;
+            for (auto& uv : pts)
+                t.points.insert(t.points.end(), {u(uv[0]), u(uv[1]), p, p0 + p, g * t.lds_dwords, 0, 0, 0});
+            for (auto& tr : tris) {
+                if (topo == 2) t.tris.push_back({first + tr[0], first + tr[2], first + tr[1]});  // clockwise
+                else t.tris.push_back({first + tr[0], first + tr[1], first + tr[2]});
+            }
+        }
+    }
+    t.group_first.push_back(t.points.size() / 8);
+    return {};
+}
+
 bool gpu_vertices(vkdraw::Draw& d, std::string& why, const GpuRegs& r, u64 vs, u32 attributes, const Target& t,
                   const std::vector<u32>& index, const std::vector<std::array<size_t, 3>>& tris_in, bool rects, const Memory& mem) {
     PrepareParts part("the vertex shader: decoded (its fetch shader with it)");
@@ -1006,6 +1247,7 @@ bool gpu_vertices(vkdraw::Draw& d, std::string& why, const GpuRegs& r, u64 vs, u
     for (size_t k = 0; k < vals.buffers.size() && k < 64; k++)
         if ((vals.buffers[k].v[3] >> 23) & 1) st.add_tid |= 1ull << k;
     st.step_rate[0] = reg(r, 0x2a8, 1), st.step_rate[1] = reg(r, 0x2a9, 1);
+    st.domain = g_tess != nullptr;
     // the program, as decoded (its fetch shader's code included), and the state: translated once
     u64 code_hash = 0x9e3779b97f4a7c15ull;
     for (const auto& in : prog.code) code_hash = (code_hash ^ in.w0 ^ (u64(in.w1) << 32) ^ (u64(in.lit) << 16)) * 0x100000001b3ull;
@@ -1035,8 +1277,15 @@ bool gpu_vertices(vkdraw::Draw& d, std::string& why, const GpuRegs& r, u64 vs, u
     std::memcpy(d.viewport, v, sizeof v);
     part.to("the vertex shader: its buffers unpacked");
     if (!unpack_buffers(vals.buffers, mem, d.vs_buffers, why)) return false;
+    if (g_tess) {  // a domain shader's points, and its groups' LDS (and 64 KiB more, as it reads them)
+        d.vs_buffers.push_back(std::make_shared<std::vector<u32>>(g_tess->points));
+        auto lds = std::make_shared<std::vector<u32>>((g_tess->lds.size() * g_tess->lds_dwords + 16384 + 3) / 4 * 4, 0);
+        for (size_t g = 0; g < g_tess->lds.size(); g++)
+            std::memcpy(lds->data() + g * g_tess->lds_dwords, g_tess->lds[g].data(), g_tess->lds[g].size());
+        d.vs_buffers.push_back(std::move(lds));
+    }
     part.to("the vertex shader: indices, GLSL copied, values");
-    u32 offset = reg(r, 0x102, 0);  // VGT_INDX_OFFSET
+    u32 offset = g_tess ? 0 : reg(r, 0x102, 0);  // VGT_INDX_OFFSET
     d.indices.resize(tris_in.size() * 3);
     u32* o = d.indices.data();
     for (const auto& tri : tris_in)
@@ -1052,7 +1301,7 @@ bool gpu_vertices(vkdraw::Draw& d, std::string& why, const GpuRegs& r, u64 vs, u
     d.vs_id = g.id;
     d.vs_values = std::move(vals.u);
     d.cull = reg(r, 0x205, 0);
-    d.instances = std::max(r.instances, 1u);
+    d.instances = g_tess ? 1 : std::max(r.instances, 1u);
     return true;
 }
 
@@ -1716,13 +1965,19 @@ std::string gpu_draw(const GpuRegs& r, u32 count, u64 indices, u32 first) {
     u64 vs = program(r, 0x48), ps = program(r, 0x08);
     if (!vs) return "(no vertex shader)";
     // tessellation (a hull shader) or a geometry shader on: the program in the vertex shader's
-    // place is then the domain shader, or the geometry shader's copy shader. Not done yet.
+    // place is then the domain shader (Tess, below), or the geometry shader's copy shader (not
+    // done yet)
     u32 stages = reg(r, 0x2d5, 0);  // VGT_SHADER_STAGES_EN
-    if (stages & 0x24) {
-        const char* what = stages & 4 ? (stages & 0x20 ? "tessellation and a geometry shader" : "tessellation") : "a geometry shader";
+    if (stages & 0x20) {
+        const char* what = stages & 4 ? "tessellation and a geometry shader" : "a geometry shader";
         note(std::format("draws with {}", what));
         return std::format("({}: not drawn)", what);
     }
+    bool tessellated = stages & 4;
+    Tess tess;
+    struct Unset {
+        ~Unset() { g_tess = nullptr; }
+    } unset;
     part.to("the memory's snapshot");
     Memory mem;
     mem.snapshot();
@@ -1752,7 +2007,20 @@ std::string gpu_draw(const GpuRegs& r, u32 count, u64 indices, u32 first) {
         }
     }
     part.to("the triangles assembled");
-    auto tris_in = assemble(type, count, rects, known);
+    std::vector<std::array<size_t, 3>> tris_in;
+    if (tessellated) {  // the patches' points, numbered, and their triangles
+        if (std::string why = tessellate(r, index, mem, tess); !why.empty()) return why;
+        if (r.instances > 1) note("instanced tessellated draws (only the first instance drawn)");
+        count = u32(tess.points.size() / 8);
+        index.resize(count);
+        for (u32 i = 0; i < count; i++) index[i] = i;
+        tris_in = tess.tris;
+        rects = false, known = true;
+        g_tess = &tess;
+        if (!count || tris_in.empty()) return "(tessellation: no triangles)";
+    } else {
+        tris_in = assemble(type, count, rects, known);
+    }
     if (!known) {
         note(std::format("primitive type {:#x}", type));
         return std::format("(primitive type {:#x}: not drawn)", type);
@@ -1870,12 +2138,28 @@ std::string gpu_draw(const GpuRegs& r, u32 count, u64 indices, u32 first) {
     // each instance's vertices after the one before's, n of them (v1 and v2 its number divided
     // by the step rates, v3 the number)
     size_t n = count + (rects ? count / 3 : 0);
-    u32 instances = std::max(r.instances, 1u);
+    u32 instances = tessellated ? 1 : std::max(r.instances, 1u);
     out.pos.assign(n * instances * 4, 0);
     out.param.assign(n * instances * out.params * 4, 0);
     u32 vs_user = (r.sh[0x4b] >> 1) & 0x1f;
     u32 step0 = std::max(reg(r, 0x2a8, 1), 1u), step1 = std::max(reg(r, 0x2a9, 1), 1u);
-    for (u32 inst = 0; inst < instances; inst++) {
+    for (u32 inst = 0; inst < instances && tessellated; inst++) {  // a domain shader: each group's points, its LDS
+        Wave w;
+        VsIo io(out);
+        for (size_t g = 0; g + 1 < tess.group_first.size(); g++)
+            for (u32 at = u32(tess.group_first[g]), end = u32(tess.group_first[g + 1]); at < end; at += LANES) {
+                w.s.fill(0);
+                for (u32 k = 0; k < vs_user && k < 16; k++) w.s[k] = r.sh[0x4c + k];
+                u32 lanes = std::min<u32>(LANES, end - at);
+                for (u32 l = 0; l < lanes; l++)
+                    for (u32 k = 0; k < 4; k++) w.v[k][l] = tess.points[size_t(at + l) * 8 + k];
+                w.set_exec(lanes == 64 ? ~0ull : (1ull << lanes) - 1);
+                w.lds = &tess.lds[g];
+                io.first = at;
+                run(w, vs, io, mem);
+            }
+    }
+    for (u32 inst = 0; inst < instances && !tessellated; inst++) {
         Wave w;
         VsIo io(out);
         for (u32 at = 0; at < count; at += LANES) {

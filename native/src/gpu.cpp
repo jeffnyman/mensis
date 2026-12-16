@@ -370,6 +370,8 @@ struct Walk {
                 }
                 if (is_draw(op)) {
                     u64 vs = note_shader(q, "vs", 0x48, 0x4a, 0x4c), ps = note_shader(q, "ps", 0x08, 0x0a, 0x0c);
+                    if (r.ctx_set[0x2d5] && (r.ctx[0x2d5] & 4))  // tessellation on (VGT_SHADER_STAGES_EN): its LS and HS too
+                        note_shader(q, "ls", 0x148, 0x14a, 0x14c), note_shader(q, "hs", 0x108, 0x10a, 0x10c);
                     what += std::format(" [vs {:#x}, ps {}]", vs, ps ? std::format("{:#x}", ps) : "none");
                     std::string done;
                     if (op == 0x2d && body >= 1) done = gpu_draw(r, b[0], 0, 0);

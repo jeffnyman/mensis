@@ -135,8 +135,9 @@ i64 set_vs_shader(const u64* a, std::string& note) {
 // The stages before the vertex shader's place, for tessellation (LS, the vertex shader then;
 // HS, the hull shader) and geometry shaders (ES, the vertex shader then; GS): (cmd, dwords,
 // the stage's registers, ...). Each stage's structure starts as the others do (the program's
-// address, its two resource words); what follows (tessellation's levels, the geometry
-// shader's rings) isn't written yet: the draws that use these stages aren't drawn.
+// address, its two resource words); the HS's tessellation registers are written too
+// (set_hs_shader), the geometry shader's rings not yet: draws with a geometry shader aren't
+// drawn.
 i64 set_stage(const u64* a, std::string& note, u32 base, bool modifier) {
     const u32* r = reinterpret_cast<const u32*>(a[2]);
     if (!a[0] || u32(a[1]) < 8) return -1;
@@ -154,8 +155,26 @@ i64 set_stage(const u64* a, std::string& note, u32 base, bool modifier) {
 
 // sceGnmSetLsShader(cmd, dwords, LsStageRegisters*, modifier)
 i64 set_ls_shader(const u64* a, std::string& note) { return set_stage(a, note, 0x148, true); }
-// sceGnmSetHsShader(cmd, dwords, HsStageRegisters*, ...)
-i64 set_hs_shader(const u64* a, std::string& note) { return set_stage(a, note, 0x108, false); }
+// sceGnmSetHsShader(cmd, dwords, HsStageRegisters*, LS-HS configuration): the stage's
+// program and resource words, then its tessellation registers: VGT_TF_PARAM (the domain, the
+// spacing, the triangles' winding), VGT_HOS_MAX_TESS_LEVEL and MIN; and VGT_LS_HS_CONFIG
+// (patches in a group, control points in and out: the low 20 bits of the last argument)
+i64 set_hs_shader(const u64* a, std::string& note) {
+    const u32* r = reinterpret_cast<const u32*>(a[2]);
+    if (!a[0] || u32(a[1]) < 18) return -1;
+    Writer w(a[0], u32(a[1]));
+    if (r) {
+        w.regs(SET_SH_REG, 0x108, {r[0], r[1]});  // SPI_SHADER_PGM_LO_HS, HI
+        w.regs(SET_SH_REG, 0x10a, {r[2], r[3]});  // SPI_SHADER_PGM_RSRC1_HS, RSRC2
+        w.regs(SET_CONTEXT_REG, 0x2db, {r[4]});  // VGT_TF_PARAM
+        w.regs(SET_CONTEXT_REG, 0x286, {r[5], r[6]});  // VGT_HOS_MAX_TESS_LEVEL, MIN
+        note = std::format("program at {:#x}; tf param {:#x}, levels {:#x} {:#x}, then {:#x} {:#x}", u64(r[0]) << 8 | u64(r[1]) << 40,
+                           r[4], r[5], r[6], r[7], r[8]);
+    }
+    w.regs(SET_CONTEXT_REG, 0x2d6, {u32(a[3]) & 0xfffff});  // VGT_LS_HS_CONFIG
+    w.fill();
+    return 0;
+}
 // sceGnmSetEsShader(cmd, dwords, EsStageRegisters*, modifier)
 i64 set_es_shader(const u64* a, std::string& note) { return set_stage(a, note, 0xc8, true); }
 // sceGnmSetGsShader(cmd, dwords, GsStageRegisters*)

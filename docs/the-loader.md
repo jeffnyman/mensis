@@ -1511,6 +1511,30 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     3,331 and 3,295. One other run stopped at flip 1,821 on a fault in the game's own
     allocator (thread GXRender, a free block's links overwritten); not seen before, nor in
     the two runs after it.
+83. **Tessellation.** About 66 draws a frame in the clinic (and more in the cutscene) used
+    tessellation, and weren't drawn: shadows on the ground under characters, and wide,
+    faint passes, into a pair of 16-bit float targets the lighting reads. `sceGnmSetHsShader`'s
+    stand-in now writes what the driver does: `VGT_TF_PARAM` (here a quad domain, whole-number
+    spacing, clockwise triangles), `VGT_HOS_MAX_TESS_LEVEL` and `MIN` from the HS's structure,
+    and `VGT_LS_HS_CONFIG` (15 patches a group, one control point in and out) from its last
+    argument. The draw's vertices are then the patches' control points. The CPU runs the LS
+    and the HS a group of patches at a time, as the hardware does, sharing the group's LDS:
+    the LS writes each point's 30 values there; the HS stores the tessellation factors (3
+    outside, 1 inside) into the factor ring, and the interpreter now notes a wave's stores
+    (`shade::g_stores`), so they are read from where it put them. A tessellator turns each
+    patch's factors into points and triangles, ring by ring, as Vulkan describes it (an inner
+    factor of 1 with an outer one over it taken as 2): here 12 triangles round a centre. The
+    domain shader, in the vertex shader's place, then runs once a point (v0, v1 the point's u
+    and v; v2 the patch in its group; v3 the patch), reading the LS's values from its group's
+    LDS: on the CPU from the LDS itself, on the GPU from a buffer, the translator turning its
+    `ds_read`s into reads of it (and `v_mad_i32_i24`, which it lacked). Both draw the same
+    triangles: 5 of the 8 tessellated draws saved in the cutscene the same in every pixel,
+    the other 3 within a few hundred pixels. (Fractional spacing, isolines, and points or
+    lines out, which these draws don't use, are noted or approximated.) Title 11 of 14 the
+    same; in game 75 of 80 (the other five menu draws, a few pixels each, none tessellated),
+    depth the same, validation clean, all 100 dispatches the same; `check.py` 27 the same.
+    Draws 1,944,795 and 1,969,197, flips 3,146 and 3,172: some 5% fewer flips than before,
+    the tessellated draws' cost (each its LS and HS on the CPU, its points and LDS sent up).
 
 ## Files
 

@@ -288,9 +288,11 @@ void decode_into(Program& p, u64 pc, const shade::Memory& mem, const u32* user, 
             // ds_swizzle_b32 in its quad mode (offset bit 15) swaps values within each 2x2
             // quad, through no memory: a subgroup's quad operations do the same. The rest
             // reads and writes the LDS.
+            // (reads of it are let through, for a domain shader: Writer::lds_op)
             u32 op = (w0 >> 18) & 0xff;
-            if (op != 53) p.why = "LDS instructions";
-            else if (!(w0 & 0x8000)) p.why = "ds_swizzle_b32 in its bit-mask mode";
+            bool read = op == 54 || op == 55 || op == 56 || op == 118 || op == 119 || op == 120;
+            if (op == 53 && !(w0 & 0x8000)) p.why = "ds_swizzle_b32 in its bit-mask mode";
+            else if (op != 53 && !read) p.why = "LDS instructions";
         }
         if (!p.why.empty()) return;
     }
@@ -715,7 +717,7 @@ std::string PsState::key() const {
 }
 
 std::string VsState::key() const {
-    std::string k = std::format("{}:{}:{:x}:{}:{}", user_count, attributes, add_tid, step_rate[0], step_rate[1]);
+    std::string k = std::format("{}:{}:{:x}:{}:{}:{}", user_count, attributes, add_tid, step_rate[0], step_rate[1], domain);
     for (u32 c : input_cntl) k += std::format(":{:x}", c);
     return k;
 }
@@ -728,6 +730,7 @@ struct Writer {
     const PsState& st;
     bool vertex = false;  // a vertex shader (else a pixel shader)
     const CsState* cs = nullptr;  // a compute shader's
+    bool domain = false;  // a domain shader: its LDS reads from the buffer BL (lds_op)
     u32 store = 0;  // the next buffer store's
     bool scc_lanes = false;  // scc was last set by an operation on lane masks: it differs from lane to lane
 
@@ -894,6 +897,7 @@ struct Writer {
     void buffer_op(const Inst& in);
     void export_op(const Inst& in);
     void swizzle_op(const Inst& in);
+    void lds_op(const Inst& in);
     bool quad = false;  // quad operations used (GL_KHR_shader_subgroup_quad)
 };
 
@@ -918,6 +922,43 @@ void Writer::swizzle_op(const Inst& in) {
                      "subgroupQuadBroadcast(x, 2u), subgroupQuadBroadcast(x, 3u)); "
                      "uint r = q[({}u >> (2u * (gl_SubgroupInvocationID & 3u))) & 3u]; if (exec_lo != 0u) {} = r; }}",
                      a, pattern, vdst(d)));
+}
+
+// A domain shader's LDS reads (ds_read_b32, read2, read2st64, and the same of 64 bits): from
+// BL, its group's LDS (64 KiB, from ldsbase, in dwords), where the CPU ran the LS and the HS
+void Writer::lds_op(const Inst& in) {
+    if (!domain) {
+        fail("LDS instructions");
+        return;
+    }
+    u32 op = (in.w0 >> 18) & 0xff, off0 = in.w0 & 0xff, off1 = (in.w0 >> 8) & 0xff;
+    u32 d = in.w1 >> 24;
+    std::string a = src(256 + (in.w1 & 0xff), 0);
+    auto at = [&](u32 bytes) {  // the dword at address a + bytes
+        return std::format("lds_read({} + {}u)", a, bytes);
+    };
+    switch (op) {
+        case 54: vwrite(d, at(off0 | (off1 << 8))); break;
+        case 55: case 56: {
+            u32 unit = op == 55 ? 4 : 256;
+            line(std::format("{{ uint r0 = {}, r1 = {}; if (exec_lo != 0u) {{ {} = r0; {} = r1; }} }}", at(off0 * unit), at(off1 * unit),
+                             vdst(d), vdst(d + 1)));
+            break;
+        }
+        case 118: {
+            u32 o = off0 | (off1 << 8);
+            line(std::format("{{ uint r0 = {}, r1 = {}; if (exec_lo != 0u) {{ {} = r0; {} = r1; }} }}", at(o), at(o + 4), vdst(d), vdst(d + 1)));
+            break;
+        }
+        case 119: case 120: {
+            u32 unit = op == 119 ? 8 : 512;
+            line(std::format("{{ uint r0 = {}, r1 = {}, r2 = {}, r3 = {}; if (exec_lo != 0u) {{ {} = r0; {} = r1; {} = r2; {} = r3; }} }}",
+                             at(off0 * unit), at(off0 * unit + 4), at(off1 * unit), at(off1 * unit + 4), vdst(d), vdst(d + 1), vdst(d + 2),
+                             vdst(d + 3)));
+            break;
+        }
+        default: fail("LDS instructions");
+    }
 }
 
 void Writer::scalar(const Inst& in) {
@@ -1156,6 +1197,7 @@ std::string alu(u32 op, bool& is_float) {
         case 0x11e: return "((1u << (a & 31u)) - 1u) << (b & 31u)";
         case 0x122: return "uint(bitCount(a)) + b";
         case 0x12f: return "f2h_rtz(fa) | (f2h_rtz(fb) << 16)";
+        case 0x142: return "uint(bitfieldExtract(int(a), 0, 24) * bitfieldExtract(int(b), 0, 24)) + c";  // v_mad_i32_i24
         case 0x143: return "(a & 0xffffffu) * (b & 0xffffffu) + c";
         case 0x148: return "(c & 31u) == 0u ? 0u : bitfieldExtract(a, int(b & 31u), int(min(c & 31u, 32u - (b & 31u))))";
         case 0x149: return "(c & 31u) == 0u ? 0u : uint(bitfieldExtract(int(a >> (b & 31u)), 0, int(c & 31u)))";
@@ -1821,7 +1863,10 @@ bool translate_body(Writer& w, const Program& p) {
             case MIMG: w.image_op(in); break;
             case MUBUF: case MTBUF: w.buffer_op(in); break;
             case EXP: w.export_op(in); break;
-            case DS: w.swizzle_op(in); break;  // (the decoder lets no other through)
+            case DS:  // (the decoder lets no others through)
+                if (((in.w0 >> 18) & 0xff) == 53) w.swizzle_op(in);
+                else w.lds_op(in);
+                break;
             default: w.fail("instruction format"); break;
         }
         if (!w.why.empty()) return false;
@@ -1916,6 +1961,7 @@ Glsl vertex_shader(const Program& p, const VsState& vs) {
     none.add_tid = vs.add_tid;
     Writer w(none);
     w.vertex = true;
+    w.domain = vs.domain;
     if (!translate_body(w, p)) {
         g.why = w.why;
         return g;
@@ -1925,6 +1971,12 @@ Glsl vertex_shader(const Program& p, const VsState& vs) {
     for (u32 k = 0; k < w.buffer; k++)
         s += std::format("layout(set = 0, binding = {}, std430) readonly buffer Buffer{} {{ uvec4 B{}[]; }};\n", k < 15 ? 17 + k : 72 + (k - 15),
                          k, k);
+    if (vs.domain) {  // the points (BD) and the groups' LDS (BL), after the shader's own buffers
+        for (u32 k = w.buffer, i = 0; i < 2; k++, i++)
+            s += std::format("layout(set = 0, binding = {}, std430) readonly buffer Buffer{} {{ uvec4 {}[]; }};\n", k < 15 ? 17 + k : 72 + (k - 15),
+                             k, i ? "BL" : "BD");
+        s += "uint ldsbase;\nuint lds_read(uint a) { uint i = ldsbase + ((a >> 2) & 0x3fffu); return BL[i >> 2][i & 3u]; }\n";
+    }
     s += "layout(push_constant) uniform Viewport { vec4 xy; vec2 z; } X;\n";
     for (u32 a = 0; a < vs.attributes; a++) s += std::format("layout(location = {}) out vec4 a{};\n", a, a);
     s += HELPERS;
@@ -1934,6 +1986,10 @@ Glsl vertex_shader(const Program& p, const VsState& vs) {
                                        {1, std::format("uint(gl_InstanceIndex) / {}u", std::max(vs.step_rate[0], 1u))},
                                        {2, std::format("uint(gl_InstanceIndex) / {}u", std::max(vs.step_rate[1], 1u))},
                                        {3, "uint(gl_InstanceIndex)"}};
+    if (vs.domain) {
+        for (u32 k = 0; k < 4; k++) init[k] = std::format("BD[2 * gl_VertexIndex].{}", "xyzw"[k]);
+        s += "    ldsbase = BD[2 * gl_VertexIndex + 1].x;\n";
+    }
     s += registers(w, vs.user_count, "0xffffffffu", init);
     s += "    vec4 pos = vec4(0.0, 0.0, 0.0, 1.0);\n";
     for (u32 k = 0; k < 32; k++) s += std::format("    vec4 P{} = vec4(0.0);\n", k);
@@ -1957,7 +2013,7 @@ Glsl vertex_shader(const Program& p, const VsState& vs) {
     if (s.find("uint64_t") != std::string::npos)
         s.insert(s.find('\n') + 1, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
     g.text = s;
-    g.buffers = w.buffer;
+    g.buffers = w.buffer + (vs.domain ? 2 : 0);
     return g;
 }
 

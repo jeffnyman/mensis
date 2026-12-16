@@ -89,6 +89,10 @@ struct VsState {
     // VGT_INSTANCE_STEP_RATE_0 and 1: v1 and v2 are the instance's number divided by them (v3
     // the number itself), for the fetch shader's buffers read once in so many instances
     u32 step_rate[2] = {1, 1};
+    // a domain shader's (tessellation's, in the vertex shader's place): v0-v3 (u, v, the patch
+    // in its group, the patch) from the buffer after its own, two uvec4 a point (the second's x
+    // where its group's LDS starts, in dwords), and its LDS reads from the one after that
+    bool domain = false;
     std::string key() const;  // all of it, for a translation kept to be used again
 };
 

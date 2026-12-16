@@ -22,6 +22,9 @@
 #include <mutex>
 
 namespace mensis::shade {
+
+thread_local std::vector<std::pair<u64, u32>>* g_stores = nullptr;
+
 namespace {
 
 std::mutex g_notes_lock;
@@ -1427,7 +1430,9 @@ T load(const Memory& mem, u64 at) {
 }
 template <class T>
 void store(const Memory& mem, u64 at, T v) {
-    if (mem.ok(at, sizeof(T))) std::memcpy(reinterpret_cast<void*>(at), &v, sizeof(T));
+    if (!mem.ok(at, sizeof(T))) return;
+    std::memcpy(reinterpret_cast<void*>(at), &v, sizeof(T));
+    if (g_stores) g_stores->push_back({at, u32(sizeof(T))});
 }
 
 struct Buffer {  // a buffer descriptor (V#)
@@ -1545,7 +1550,10 @@ void buffer_op(Wave& w, const Memory& mem, u32 w0, u32 w1) {
             if (is_store) {
                 u32 in[4] = {0, 0, 0, 0};
                 for (u32 c = 0; c < comps; c++) in[c] = w.v[(vdata + c) & 255][size_t(ln)];
-                if (in_range && mem.ok(at, u64(l.bytes))) pack(dfmt, nfmt, in, reinterpret_cast<unsigned char*>(at));
+                if (in_range && mem.ok(at, u64(l.bytes))) {
+                    pack(dfmt, nfmt, in, reinterpret_cast<unsigned char*>(at));
+                    if (g_stores) g_stores->push_back({at, u32(l.bytes)});
+                }
             } else {
                 u32 raw[4] = {0, 0, 0, is_int(nfmt) ? 1u : u(1.0f)}, out[4];
                 if (in_range && mem.ok(at, u64(l.bytes))) unpack(dfmt, nfmt, reinterpret_cast<const unsigned char*>(at), raw);
@@ -1559,6 +1567,7 @@ void buffer_op(Wave& w, const Memory& mem, u32 w0, u32 w1) {
             if (bytes < 4) {
                 u32 v = w.v[vdata][size_t(ln)];
                 std::memcpy(reinterpret_cast<void*>(at), &v, bytes);
+                if (g_stores) g_stores->push_back({at, bytes});
             } else {
                 for (u32 k = 0; k < bytes / 4; k++) store<u32>(mem, at + 4 * k, w.v[(vdata + k) & 255][size_t(ln)]);
             }

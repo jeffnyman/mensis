@@ -66,6 +66,9 @@ struct Result { Stop stop; u64 pc; };
 // Run the wave from pc until s_endpgm (end), s_barrier (resume at pc), or something it can't
 // do (fault, noted)
 Result run(Wave& w, u64 pc, Io& io, const Memory& mem);
+// The buffer stores the waves this thread runs make, noted while set: where, and the bytes
+// (a hull shader's tessellation factors are found by them)
+extern thread_local std::vector<std::pair<u64, u32>>* g_stores;
 
 // What couldn't be done, counted for the summary
 void note(const std::string& what, u64 n = 1);
