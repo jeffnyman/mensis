@@ -360,6 +360,31 @@ Values evaluate(const Program& p, const u32* user, u32 user_count, const shade::
     // from here, until a label a branch before reaches. It is still gone through (so that each
     // load keeps its place in U), but what it does to the registers is forgotten there
     bool dead = false;
+    // SGPRs kept in a VGPR's lanes (v_writelane_b32, as a compiler spills them), for the
+    // v_readlane_b32 that gets them back: by (VGPR, lane), what was written and whether it is
+    // known (not if it was written twice: which of the two reaches the read isn't followed)
+    std::map<std::pair<u32, u32>, std::pair<u32, bool>> lanes;
+    std::set<u32> lanes_lost;  // VGPRs written at a lane not known: none of theirs is
+    auto write_lane = [&](u32 v, u32 lane_code, u32 src_code, u32 lit) {
+        bool lane_ok = true, ok = !dead;
+        u32 lane = get(lane_code, lit, lane_ok) & 63, x = get(src_code, lit, ok);
+        if (!lane_ok) {
+            lanes_lost.insert(v);
+            return;
+        }
+        auto [it, fresh] = lanes.try_emplace({v, lane}, x, ok);
+        if (!fresh) it->second.second = false;
+    };
+    auto read_lane = [&](u32 dst, u32 v, u32 lane_code, u32 lit) {
+        bool ok = true;
+        u32 lane = get(lane_code, lit, ok) & 63;
+        auto it = lanes.find({v, lane});
+        if (ok && !lanes_lost.count(v) && it != lanes.end() && it->second.second && dst < 128) {
+            s[dst] = it->second.first, known[dst] = true;
+            return;
+        }
+        forget(dst, 1);
+    };
     for (const Inst& in : p.code) {
         u32 w0 = in.w0;
         if (auto it = labels.find(in.at); it != labels.end()) {
@@ -614,12 +639,15 @@ Values evaluate(const Program& p, const u32* user, u32 user_count, const shade::
             case VOP2: {
                 u32 op = (w0 >> 25) & 0x3f;
                 if (op >= 0x25 && op <= 0x2a) forget(106, 2);
-                if (op == 1) forget((w0 >> 17) & 0xff, 1);  // v_readlane_b32
+                if (op == 1) read_lane((w0 >> 17) & 0xff, (w0 & 0x1ff) - 256, (w0 >> 9) & 0xff, in.lit);
+                if (op == 2) write_lane((w0 >> 17) & 0xff, (w0 >> 9) & 0xff, w0 & 0x1ff, in.lit);
                 break;
             }
             case VOP3: {
-                u32 op = (w0 >> 17) & 0x1ff;
-                if (op < 0x100 || op == 0x101 || (op >= 0x125 && op <= 0x12a) || op == 0x16d || op == 0x182)
+                u32 op = (w0 >> 17) & 0x1ff, w1 = in.w1;
+                if (op == 0x101) read_lane(w0 & 0xff, (w1 & 0x1ff) - 256, (w1 >> 9) & 0x1ff, in.lit);
+                else if (op == 0x102) write_lane(w0 & 0xff, (w1 >> 9) & 0x1ff, w1 & 0x1ff, in.lit);
+                else if (op < 0x100 || (op >= 0x125 && op <= 0x12a) || op == 0x16d || op == 0x182)
                     forget(op >= 0x125 && op != 0x182 ? (w0 >> 8) & 0x7f : w0 & 0xff, 2);
                 break;
             }
@@ -766,6 +794,9 @@ struct Writer {
     std::vector<u32> image_loads, array_loads;  // a compute shader's loads: of kept memory, and of unpacked elements
     std::set<u32> raw_loads;  // which of the arrays are memory as it is
     bool depth_out = false;  // a pixel shader's: it exports the pixel's depth
+    // VGPRs used as lanes (v_writelane_b32), each an array ln<n> of them, until written as a
+    // value (a compiler's spill slot, its register then used again); and all that were
+    std::set<u32> lane_regs, lane_arrays;
 
     // A store's value as the uvec4 written to a uint image (its texel the element as in
     // memory), from its components' registers, as the CPU's interpreter packs them
@@ -821,6 +852,7 @@ struct Writer {
     // A 32-bit source operand, as a uint expression
     std::string src(u32 code, u32 lit) {
         if (code >= 256) {
+            if (lane_regs.count(code - 256)) fail("a vector register used both as lanes and as a value");
             vgprs.insert(code - 256);
             if (!uni.vgprs.count(code - 256)) varying_read = true;
             else if (shadow) return std::format("vu{}", code - 256);
@@ -862,6 +894,7 @@ struct Writer {
         return r.empty() ? "dummy" : r;
     }
     std::string vdst(u32 v) {
+        lane_regs.erase(v);
         vgprs.insert(v);
         v_written.push_back(v);
         return std::format("v{}", v);
@@ -1276,6 +1309,20 @@ void Writer::vector(const Inst& in) {
         }
     }
     if (op == 0x180) return;  // v_nop
+    if (op == 0x101 || op == 0x102) {  // v_readlane_b32, v_writelane_b32: an SGPR kept in a VGPR's lane
+        std::string lane = src(in.enc == VOP2 ? srcs[1] - 256 : srcs[1], lit);
+        if (op == 0x102) {
+            std::string x = src(srcs[0], lit);
+            lane_regs.insert(vd);
+            lane_arrays.insert(vd);
+            line(std::format("ln{}[{} & 63u] = {};", vd, lane, x));
+        } else if (srcs[0] < 256 || !lane_regs.count(srcs[0] - 256)) {
+            fail("reading a lane of a vector register");
+        } else {
+            line(std::format("{} = ln{}[{} & 63u];", sdst(vd), srcs[0] - 256, lane));
+        }
+        return;
+    }
     if (op < 0x100) {  // comparisons, into a lane mask
         u32 group = op >> 4, cond = op & 15;
         bool x = group & 1;
@@ -1485,15 +1532,18 @@ void Writer::image_op(const Inst& in) {
             fail("sampling with offsets");
             return;
         }
-        if (m == 2 || m == 3) {
-            fail("sampling with given derivatives");
-            return;
-        }
         u32 at = 0;
         std::string bias;
         if (m == 5 || m == 6) bias = fva(at++);
         std::string ref;
         if (cmp) ref = fva(at++);  // the z-compare value, after the bias
+        // given derivatives (_d, _d_cl), after that: each coordinate's along x, then along y
+        // (1D: 1 each, 3D: 3, the rest 2: a cube's in its face); the clamp, as _cl's, not used
+        bool grad = m == 2 || m == 3;
+        u32 dims = type == 8 || type == 12 ? 1 : type == 10 ? 3 : 2;
+        std::string g[6];
+        if (grad)
+            for (u32 k = 0; k < 2 * dims; k++) g[k] = fva(at++);
         u32 n = type == 8 ? 1 : type == 10 || type == 11 || type == 13 ? 3 : 2;
         std::string x = fva(at), y = n > 1 ? fva(at + 1) : "", z = n > 2 ? fva(at + 2) : "";
         std::string lod = m == 4 ? fva(at + n) : "";
@@ -1503,6 +1553,15 @@ void Writer::image_op(const Inst& in) {
             x = std::format("({} / sz{}.x)", x, image);
             if (type == 9 || type == 13 || type == 10) y = std::format("({} / sz{}.y)", y, image);
             if (type == 10) z = std::format("({} / sz{}.z)", z, image);
+        }
+        std::string dx, dy;
+        if (grad) {
+            std::string per = unnorm ? std::format(" / sz{}.{}", image, dims == 3 ? "xyz" : "xy") : "";
+            if (dims == 1) dx = std::format("vec2({}, 0.0)", g[0]), dy = std::format("vec2({}, 0.0)", g[1]);
+            if (dims == 2) dx = std::format("vec2({}, {})", g[0], g[1]), dy = std::format("vec2({}, {})", g[2], g[3]);
+            if (dims == 3) dx = std::format("vec3({}, {}, {})", g[0], g[1], g[2]), dy = std::format("vec3({}, {}, {})", g[3], g[4], g[5]);
+            if (unnorm && dims == 1) per = std::format(" / vec2(sz{}.x, 1.0)", image);
+            dx = "(" + dx + per + ")", dy = "(" + dy + per + ")";
         }
         std::string c;
         switch (type) {
@@ -1526,7 +1585,8 @@ void Writer::image_op(const Inst& in) {
                              "depth_test({1}u, ref{0}, g{0}.z), depth_test({1}u, ref{0}, g{0}.w));",
                              image, func));
             result = std::format("vec4(mix(mix(p{0}.w, p{0}.z, w{0}.x), mix(p{0}.x, p{0}.y, w{0}.x), w{0}.y))", image);
-        } else if (m == 4) result = std::format("textureLod({}, {}, {})", t, c, lod);
+        } else if (grad) result = std::format("textureGrad({}, {}, {}, {})", t, c, dx, dy);
+        else if (m == 4) result = std::format("textureLod({}, {}, {})", t, c, lod);
         else if (m == 7 || cs) result = std::format("textureLod({}, {}, 0.0)", t, c);  // (a compute shader's: no derivatives)
         else if (!bias.empty()) result = std::format("texture({}, {}, {})", t, c, bias);
         else result = std::format("texture({}, {})", t, c);
@@ -1941,6 +2001,7 @@ std::string registers(const Writer& w, u32 user_count, const std::string& exec, 
     s += "    uint vcc_lo = 0u, vcc_hi = 0u, m0 = 0u, dummy = 0u;\n    bool scc = false, exported = false, valid = true;\n";
     s += "    bool vccu = false;\n";
     for (u32 k : w.shadows) s += std::format("    uint vu{} = 0u;\n", k);
+    for (u32 k : w.lane_arrays) s += std::format("    uint ln{}[64];\n", k);
     for (u32 k = 0; k < 104; k++)
         s += std::format("    uint s{} = {};\n", k,
                          k < user_count && k < 16 ? std::format("U[{}]", k) : sinit.count(k) ? sinit.at(k) : "0u");

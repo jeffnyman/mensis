@@ -1923,6 +1923,10 @@ Result run(Wave& w, u64 pc, Io& io, const Memory& mem) {
                 o.src[0] = w0 & 0x1ff;
                 o.src[1] = 256 + ((w0 >> 9) & 0xff);
                 o.src[2] = 106;  // vcc: v_cndmask's mask, v_addc's carry
+                if (op == 1 || op == 2) {  // v_readlane_b32, v_writelane_b32: the lane an SGPR or constant
+                    o.src[1] = (w0 >> 9) & 0xff;
+                    if (op == 1) o.sdst = o.vdst;  // (into an SGPR)
+                }
                 if (op == 32) {  // v_madmk_f32: src0 * K + vsrc1
                     o.op = 0x141;
                     o.src[2] = o.src[1];

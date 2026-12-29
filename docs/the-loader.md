@@ -1535,6 +1535,29 @@ the repository's root, or name the folders with `--app0` (more than once, first 
     depth the same, validation clean, all 100 dispatches the same; `check.py` 27 the same.
     Draws 1,944,795 and 1,969,197, flips 3,146 and 3,172: some 5% fewer flips than before,
     the tessellated draws' cost (each its LS and HS on the CPU, its points and LDS sent up).
+84. **The last draws left to the CPU: lanes, and given derivatives.** Walking out of the
+    clinic, two reasons still sent draws to the CPU, and they cost most of the time there:
+    "a scalar load from an address the shader works out" (4,723 draws in an 828 s run) and
+    "sampling with given derivatives" (3,167). The first was one lighting shader
+    (`ps-2d3a5e200`) whose compiler had run out of SGPRs: it keeps fourteen of them in the
+    lanes of v3 (`v_writelane_b32`) and takes them back later (`v_readlane_b32`), one a
+    pointer it then loads through. The evaluator now follows a value through a lane (by VGPR
+    and lane, not known if written twice there), and the translator keeps such a VGPR as an
+    array of 64 in GLSL until the shader writes it as a value again. Checking it showed the
+    CPU's interpreter had the two instructions' short (VOP2) form wrong: the lane taken as
+    a VGPR, and `v_readlane`'s result put into vcc, not the SGPR named; so the CPU had been
+    drawing this shader wrongly. Now the two are near: of its draws saved on the walk, the
+    one that draws pixels (48 triangles, 5,000 to 9,000 pixels) within a few in 100 on most
+    of them, a handful at triangles' edges further off; why the rest differ isn't yet known.
+    Given derivatives (`image_sample_d`, `_d_cl`) now become `textureGrad`, the derivatives
+    read as the CPU reads them, after the bias and compare value (one pair for 1D, two for
+    2D and a cube's face, three for 3D; `_d_cl`'s clamp not used, as `_cl`'s isn't). Its
+    shader's saved draws drew no pixels on the walk, so it is checked only as far as running
+    on the GPU with the validation layer clean. No draw is drawn on the CPU on the walk now.
+    The walk's 3,300 flips took 458 s, not 828; walking, 3.5 to 3.9 flips a second, not 1.6;
+    the draws 294 s, not 654. Title 11 of 14 the same; in game 76 of 80, depth the same,
+    validation clean, all 100 dispatches the same; `check.py` 27 the same. Draws 2,150,166
+    and 2,233,859, flips 3,321 and 3,398 (some 6% more than before).
 
 ## Files
 
